@@ -61,7 +61,7 @@ enum Backend {
     }
 
     static func signIn(email: String, password: String) async throws {
-        let a = try await auth("token?grant_type=password", body: ["email": email, "password": password])
+        let a = try await auth("token?grant_type=password", body: ["email": loginEmail(email), "password": password])
         try store(a)
     }
 
@@ -140,6 +140,23 @@ enum Backend {
                           prefer: "return=minimal")
     }
 
+    /// Calls one of the server functions in supabase/functions.
+    @discardableResult
+    static func function(_ name: String, _ body: [String: Any]) async throws -> Data {
+        try await raw("functions/v1/" + name, method: "POST",
+                      body: try JSONSerialization.data(withJSONObject: body), token: try await token())
+    }
+
+    /// Driver IDs without an @ sign in as an address on a domain that can never receive mail.
+    static let driverDomain = "drivers.carlume.invalid"
+    static func loginEmail(_ login: String) -> String {
+        let l = login.trimmingCharacters(in: .whitespaces).lowercased()
+        return l.contains("@") ? l : l + "@" + driverDomain
+    }
+    static func shownLogin(_ email: String) -> String {
+        email.hasSuffix("@" + driverDomain) ? String(email.dropLast(driverDomain.count + 1)) : email
+    }
+
     /// Calls a database function (create_fleet, join_vehicle, ...). Returns its raw JSON answer.
     @discardableResult
     static func rpc(_ name: String, _ args: [String: Any] = [:]) async throws -> Data {
@@ -185,9 +202,9 @@ enum Backend {
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if !(200..<300).contains(code) && !allowError {
-            struct E: Decodable { let message: String?; let msg: String?; let hint: String? }
+            struct E: Decodable { let message: String?; let msg: String?; let hint: String?; let error: String? }
             let e = try? JSONDecoder().decode(E.self, from: data)
-            throw Failure(message: e?.message ?? e?.msg ?? "The server answered with error \(code).")
+            throw Failure(message: e?.error ?? e?.message ?? e?.msg ?? "The server answered with error \(code).")
         }
         return data
     }

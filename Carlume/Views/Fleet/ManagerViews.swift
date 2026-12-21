@@ -8,6 +8,7 @@ final class FleetStore: ObservableObject {
     @Published var alerts: [FleetAlert] = []
     @Published var drivers: [String: String] = [:]        // user id -> name
     @Published var todayChecks: [String: [FleetCheck]] = [:]   // vehicle id -> today's check-ins and check-outs
+    @Published var people: [FleetPerson] = []                 // drivers and managers of this fleet
     @Published var error: String?
     @Published var loading = false
 
@@ -37,12 +38,22 @@ final class FleetStore: ObservableObject {
                 alerts = []
                 todayChecks = [:]
             }
-            struct Member: Decodable { let user_id: String }
-            let members = try await Backend.select("fleet_members?select=user_id&fleet_id=eq.\(f.id)", as: Member.self)
+            struct Member: Decodable { let user_id: String; let role: String }
+            struct Person: Decodable { let id: String; let full_name: String; let email: String }
+            let members = try await Backend.select("fleet_members?select=user_id,role&fleet_id=eq.\(f.id)", as: Member.self)
             let uids = members.map(\.user_id).joined(separator: ",")
             if !uids.isEmpty {
-                let people = try await Backend.select("profiles?select=id,full_name,role&id=in.(\(uids))", as: Profile.self)
-                drivers = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0.full_name.isEmpty ? "Driver" : $0.full_name) })
+                let found = try await Backend.select("profiles?select=id,full_name,email&id=in.(\(uids))", as: Person.self)
+                let byID = Dictionary(uniqueKeysWithValues: found.map { ($0.id, $0) })
+                drivers = Dictionary(uniqueKeysWithValues: found.map { ($0.id, $0.full_name.isEmpty ? "Driver" : $0.full_name) })
+                people = members.map { m in
+                    FleetPerson(id: m.user_id, name: byID[m.user_id]?.full_name ?? "", role: m.role,
+                                login: Backend.shownLogin(byID[m.user_id]?.email ?? ""),
+                                vehicleID: vehicles.first { $0.driver_id == m.user_id }?.id)
+                }
+                .sorted { ($0.role, $0.name) < ($1.role, $1.name) }
+            } else {
+                people = []
             }
             error = nil
         } catch {
@@ -327,9 +338,35 @@ struct ManageFleetView: View {
     @ObservedObject var store: FleetStore
     @ObservedObject private var account = Account.shared
     @State private var adding = false
+    @State private var addingDriver = false
+    @State private var editing: FleetPerson?
+    @State private var problem: String?
 
     var body: some View {
         Form {
+            Section {
+                ForEach(store.people.filter { $0.role == "driver" }) { p in
+                    Button { editing = p } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.fill").font(.title2).foregroundStyle(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(p.name.isEmpty ? "Driver" : p.name).foregroundStyle(.primary)
+                                Text("ID \(p.login) · \(p.vehicleID.flatMap { id in store.vehicles.first { $0.id == id }?.name } ?? "no vehicle")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                Button { addingDriver = true } label: { Label("Add a driver", systemImage: "person.badge.plus") }
+                if let problem { Text(problem).font(.footnote).foregroundStyle(.orange) }
+            } header: {
+                Text("Drivers")
+            } footer: {
+                Text("Make a login for each driver and give them the driver ID and password. They pick Driver on the Carlume start screen and sign in; the vehicle you choose is linked straight away.")
+            }
+
             Section {
                 ForEach(store.vehicles) { v in
                     VStack(alignment: .leading, spacing: 2) {
@@ -357,7 +394,7 @@ struct ManageFleetView: View {
             } header: {
                 Text("Vehicles")
             } footer: {
-                Text("Each vehicle has a code. The driver signs in to Carlume as a driver and enters it. Swipe a vehicle for a new code (the old one stops working) or to remove it.")
+                Text("Drivers you add above are linked to their vehicle for you. A driver with their own account can join with the vehicle's code instead. Swipe a vehicle for a new code (the old one stops working) or to remove it.")
             }
             if let f = store.fleet {
                 Section("Plan") {
@@ -374,6 +411,8 @@ struct ManageFleetView: View {
         }
         .navigationTitle("Manage")
         .sheet(isPresented: $adding) { AddFleetVehicleView(store: store) }
+        .sheet(isPresented: $addingDriver) { AddDriverView(store: store) }
+        .sheet(item: $editing) { p in DriverDetailView(store: store, person: p) }
     }
 }
 
@@ -420,6 +459,194 @@ struct AddFleetVehicleView: View {
             dismiss()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+
+// MARK: - Drivers made by the manager
+
+struct FleetPerson: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let role: String
+    let login: String
+    let vehicleID: String?
+}
+
+/// A long, easy-to-read password the manager can hand to a driver.
+enum PasswordMaker {
+    static func make() -> String {
+        let letters = Array("abcdefghjkmnpqrstuvwxyz")
+        let digits = Array("23456789")
+        var rng = SystemRandomNumberGenerator()
+        let word = { (n: Int) in String((0..<n).map { _ in letters.randomElement(using: &rng)! }) }
+        return word(4).capitalized + "-" + word(4) + "-" + String((0..<4).map { _ in digits.randomElement(using: &rng)! })
+    }
+}
+
+struct AddDriverView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: FleetStore
+    @State private var name = ""
+    @State private var login = ""
+    @State private var password = PasswordMaker.make()
+    @State private var vehicleID: String?
+    @State private var saving = false
+    @State private var error: String?
+    @State private var made: (login: String, password: String)?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let made {
+                    Section {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("\(name) can sign in now", systemImage: "checkmark.seal.fill")
+                                .font(.headline).foregroundStyle(.green)
+                            LabeledContent("Driver ID", value: made.login).font(.body.monospaced())
+                            LabeledContent("Password", value: made.password).font(.body.monospaced())
+                        }
+                        ShareLink(item: "Your Carlume login\nOpen Carlume, tap Driver, and sign in with:\nDriver ID: \(made.login)\nPassword: \(made.password)") {
+                            Label("Send the login to the driver", systemImage: "square.and.arrow.up")
+                        }
+                    } footer: {
+                        Text("Carlume doesn't show this password again. You can set a new one from the driver's page.")
+                    }
+                } else {
+                    Section {
+                        TextField("Driver's name", text: $name).textContentType(.name)
+                        TextField("Driver ID, e.g. ahmed.van3, or an email", text: $login)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        HStack {
+                            TextField("Password", text: $password).font(.body.monospaced())
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Button { password = PasswordMaker.make() } label: { Image(systemName: "arrow.clockwise") }
+                                .accessibilityLabel("Make a new password")
+                        }
+                    } footer: {
+                        Text("At least 8 characters. Give the driver ID and password to the driver.")
+                    }
+                    Section("Vehicle") {
+                        Picker("Drives", selection: $vehicleID) {
+                            Text("None yet").tag(String?.none)
+                            ForEach(store.vehicles) { v in Text(v.name).tag(Optional(v.id)) }
+                        }
+                    }
+                    if let error { Text(error).foregroundStyle(.orange).font(.footnote) }
+                }
+            }
+            .navigationTitle(made == nil ? "Add a driver" : "Driver added")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if made == nil {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Add") { Task { await add() } }
+                            .disabled(name.isEmpty || login.count < 3 || password.count < 8 || saving)
+                    }
+                } else {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
+            }
+        }
+    }
+
+    @MainActor private func add() async {
+        guard let f = store.fleet else { return }
+        saving = true
+        defer { saving = false }
+        var body: [String: Any] = ["action": "create", "fleet_id": f.id, "full_name": name,
+                                   "login": login.trimmingCharacters(in: .whitespaces).lowercased(), "password": password]
+        if let vehicleID { body["vehicle_id"] = vehicleID }
+        do {
+            try await Backend.function("manage-driver", body)
+            made = (login.trimmingCharacters(in: .whitespaces).lowercased(), password)
+            await store.load(f)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+struct DriverDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: FleetStore
+    let person: FleetPerson
+    @State private var vehicleID: String?
+    @State private var newPassword: String?
+    @State private var working = false
+    @State private var message: String?
+    @State private var confirmRemove = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("Name", value: person.name.isEmpty ? "Driver" : person.name)
+                    LabeledContent("Driver ID", value: person.login).font(.body.monospaced())
+                }
+                Section("Vehicle") {
+                    Picker("Drives", selection: $vehicleID) {
+                        Text("None").tag(String?.none)
+                        ForEach(store.vehicles) { v in Text(v.name).tag(Optional(v.id)) }
+                    }
+                    .onChange(of: vehicleID) { _, new in
+                        guard new != person.vehicleID else { return }
+                        Task { await call(["action": "assign", "vehicle_id": new.map { $0 as Any } ?? NSNull()], done: "Vehicle changed.") }
+                    }
+                }
+                Section {
+                    if let newPassword {
+                        LabeledContent("New password", value: newPassword).font(.body.monospaced())
+                        ShareLink(item: "Your new Carlume password\nDriver ID: \(person.login)\nPassword: \(newPassword)") {
+                            Label("Send it to the driver", systemImage: "square.and.arrow.up")
+                        }
+                    } else {
+                        Button { Task {
+                            let p = PasswordMaker.make()
+                            if await call(["action": "reset_password", "password": p], done: "Password changed.") { newPassword = p }
+                        } } label: { Label("Set a new password", systemImage: "key.fill") }
+                    }
+                } footer: {
+                    Text("The old password stops working straight away.")
+                }
+                Section {
+                    Button("Remove from the fleet", role: .destructive) { confirmRemove = true }
+                }
+                if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            }
+            .disabled(working)
+            .navigationTitle(person.name.isEmpty ? "Driver" : person.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .onAppear { vehicleID = person.vehicleID }
+            .confirmationDialog("Remove \(person.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                Button("Remove driver", role: .destructive) {
+                    Task { if await call(["action": "remove"], done: "Removed.") { dismiss() } }
+                }
+            } message: {
+                Text("Their phone stops reporting for your vehicles. A login you made for them stops working.")
+            }
+        }
+    }
+
+    @MainActor @discardableResult
+    private func call(_ extra: [String: Any], done: String) async -> Bool {
+        guard let f = store.fleet else { return false }
+        working = true
+        defer { working = false }
+        var body = extra
+        body["fleet_id"] = f.id
+        body["user_id"] = person.id
+        do {
+            try await Backend.function("manage-driver", body)
+            message = done
+            await store.load(f)
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
         }
     }
 }

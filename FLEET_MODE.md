@@ -11,6 +11,14 @@ Read-only from the car on every plan: no clearing codes, no writing to the car.
   Carlume screens. The phone sends a short status about once a minute while connected
   (battery, fuel, odometer, codes, service), each warning straight away and each finished
   trip. Never the location and never the one-second data.
+- **Driver logins made by the manager:** in the app (Manage > Add a driver) or the web portal
+  (Drivers), the manager types the driver's name, a driver ID such as `ahmed.van3` (or an
+  email), a password (one is made up for them) and the vehicle. The driver opens Carlume, taps
+  Driver and signs in with that ID and password; the vehicle is already linked, so there's no
+  code to type. The manager can change the vehicle, set a new password or remove the driver.
+  Driver IDs without an @ are stored as an address on a reserved domain that never receives
+  mail, so a driver who forgets the password asks the manager. This runs in the server
+  function `manage-driver` (deployed Dec 21).
 - **Daily checks (drivers):** a card at the top of the Live screen.
   - **Check in** at the start of the day: a walk-round list (tyres, lights, body, glass,
     leaks, warning lights, brakes, belts, horn, AC, cleanliness, safety kit, papers).

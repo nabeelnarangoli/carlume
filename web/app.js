@@ -383,20 +383,64 @@ const pages = {
     const uids = (members || []).map((m) => m.user_id);
     const { data: people } = uids.length ? await db.from("profiles").select("id, full_name, email").in("id", uids) : { data: [] };
     const byId = Object.fromEntries((people || []).map((p) => [p.id, p]));
-    const { data: vehicles } = await db.from("vehicles").select("id, name, driver_id").eq("fleet_id", state.fleet.id);
-    const drives = Object.fromEntries((vehicles || []).filter((v) => v.driver_id).map((v) => [v.driver_id, v.name]));
+    const { data: vehicles } = await db.from("vehicles").select("id, name, driver_id").eq("fleet_id", state.fleet.id).order("name");
+    const vOptions = (sel) => `<option value="">No vehicle</option>` + (vehicles || []).map((v) =>
+      `<option value="${esc(v.id)}" ${v.id === sel ? "selected" : ""}>${esc(v.name)}</option>`).join("");
+    const drivesOf = (uid) => (vehicles || []).find((v) => v.driver_id === uid)?.id || "";
+    const drivers = (members || []).filter((m) => m.role === "driver");
+    const managers = (members || []).filter((m) => m.role === "manager");
     app.innerHTML = `${fleetHeader("Drivers")}
-      <p class="muted">Drivers join by signing in to the Carlume iPhone app as a driver and entering a vehicle's code (on the vehicle's page).</p>
-      <div class="panel"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Drives</th><th></th></tr>
-      ${(members || []).map((m) => `<tr><td>${esc(byId[m.user_id]?.full_name || "–")}</td><td>${esc(byId[m.user_id]?.email || "")}</td>
-        <td><span class="pill">${esc(m.role)}</span></td><td>${esc(drives[m.user_id] || "–")}</td>
-        <td>${m.user_id !== state.user.id ? `<button class="danger" data-uid="${m.user_id}">Remove</button>` : ""}</td></tr>`).join("")}</table></div>`;
-    app.querySelectorAll("button[data-uid]").forEach((b) => (b.onclick = async () => {
-      if (!confirm("Remove this person from the fleet? Their phone stops reporting for your vehicles.")) return;
-      await db.from("vehicles").update({ driver_id: null }).eq("fleet_id", state.fleet.id).eq("driver_id", b.dataset.uid);
-      const { error } = await db.from("fleet_members").delete().eq("fleet_id", state.fleet.id).eq("user_id", b.dataset.uid);
-      if (error) alert(error.message); route();
-    }));
+      <div class="panel"><h3 style="margin-top:0">Add a driver</h3>
+        <p class="muted small">Make a login for the driver. They open Carlume, tap Driver and sign in with this driver ID and password; the vehicle you pick is linked straight away.</p>
+        <form id="addDriver" class="row" style="flex-wrap:wrap;align-items:flex-end">
+          <div><label class="small">Name</label><input name="full_name" required></div>
+          <div><label class="small">Driver ID or email</label><input name="login" required minlength="3" placeholder="ahmed.van3" autocapitalize="none"></div>
+          <div><label class="small">Password</label><input name="password" required minlength="8" value="${esc(makePassword())}"></div>
+          <div><label class="small">Vehicle</label><select name="vehicle_id">${vOptions("")}</select></div>
+          <button class="btn">Add driver</button>
+        </form><div id="made"></div></div>
+      <h2>Drivers</h2>
+      <div class="panel">${drivers.length ? `<table><tr><th>Name</th><th>Driver ID</th><th>Vehicle</th><th></th></tr>
+      ${drivers.map((m) => `<tr data-uid="${esc(m.user_id)}"><td>${esc(byId[m.user_id]?.full_name || "–")}</td>
+        <td class="code">${esc(shownLogin(byId[m.user_id]?.email || ""))}</td>
+        <td><select class="assign">${vOptions(drivesOf(m.user_id))}</select></td>
+        <td class="row"><button class="ghost reset">New password</button><button class="danger remove">Remove</button></td></tr>`).join("")}</table>`
+        : `<p class="muted">No drivers yet. Add one above.</p>`}</div>
+      <h2>Managers</h2>
+      <div class="panel"><table>${managers.map((m) => `<tr><td>${esc(byId[m.user_id]?.full_name || "–")}</td><td>${esc(byId[m.user_id]?.email || "")}</td></tr>`).join("")}</table></div>`;
+
+    const driverCall = (body) => call("manage-driver", { fleet_id: state.fleet.id, ...body });
+    document.getElementById("addDriver").onsubmit = async (e) => {
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target));
+      const btn = e.target.querySelector("button"); btn.disabled = true;
+      try {
+        const r = await driverCall({ action: "create", full_name: f.full_name.trim(), login: f.login.trim().toLowerCase(),
+          password: f.password, vehicle_id: f.vehicle_id || undefined });
+        await pages["/drivers"]();
+        document.getElementById("made").innerHTML = credentials(f.full_name, r.login, f.password);
+      } catch (err) { alert(err.message); btn.disabled = false; }
+    };
+    app.querySelectorAll("tr[data-uid]").forEach((tr) => {
+      const uid = tr.dataset.uid, name = tr.cells[0].textContent, login = tr.cells[1].textContent;
+      tr.querySelector(".assign").onchange = async (e) => {
+        try { await driverCall({ action: "assign", user_id: uid, vehicle_id: e.target.value || null }); route(); }
+        catch (err) { alert(err.message); }
+      };
+      tr.querySelector(".reset").onclick = async () => {
+        if (!confirm(`Set a new password for ${name}? The old one stops working straight away.`)) return;
+        const password = makePassword();
+        try {
+          await driverCall({ action: "reset_password", user_id: uid, password });
+          document.getElementById("made").innerHTML = credentials(name, login, password);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (err) { alert(err.message); }
+      };
+      tr.querySelector(".remove").onclick = async () => {
+        if (!confirm(`Remove ${name} from the fleet? Their phone stops reporting for your vehicles, and a login you made for them stops working.`)) return;
+        try { await driverCall({ action: "remove", user_id: uid }); route(); } catch (err) { alert(err.message); }
+      };
+    });
   },
 
   async "/billing"(q) {
@@ -512,6 +556,26 @@ async function driverNames() {
   if (!uids.length) return {};
   const { data } = await db.from("profiles").select("id, full_name").in("id", uids);
   return Object.fromEntries((data || []).map((p) => [p.id, p.full_name || "Driver"]));
+}
+
+const DRIVER_DOMAIN = "drivers.carlume.invalid";
+const shownLogin = (email) => (email.endsWith("@" + DRIVER_DOMAIN) ? email.slice(0, -(DRIVER_DOMAIN.length + 1)) : email);
+function makePassword() {
+  const pick = (set, n) => Array.from(crypto.getRandomValues(new Uint32Array(n)), (x) => set[x % set.length]).join("");
+  const w = (n) => pick("abcdefghjkmnpqrstuvwxyz", n);
+  const first = w(4);
+  return first[0].toUpperCase() + first.slice(1) + "-" + w(4) + "-" + pick("23456789", 4);
+}
+function credentials(name, login, password) {
+  const text = `Your Carlume login\nOpen Carlume, tap Driver, and sign in with:\nDriver ID: ${login}\nPassword: ${password}`;
+  setTimeout(() => {
+    const b = document.getElementById("copyLogin");
+    if (b) b.onclick = () => navigator.clipboard.writeText(text).then(() => (b.textContent = "Copied"));
+  });
+  return `<div class="msg ok-msg" style="margin-top:12px"><b>${esc(name)}</b> can sign in now.<br>
+    Driver ID: <span class="code">${esc(login)}</span> · Password: <span class="code">${esc(password)}</span><br>
+    <span class="small">Carlume doesn't show this password again.</span>
+    <p class="row"><button class="ghost" id="copyLogin" type="button">Copy login to send</button></p></div>`;
 }
 
 // The list drivers see when the fleet hasn't made its own. Same as CheckItem.standard in the app.

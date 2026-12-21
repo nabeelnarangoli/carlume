@@ -122,7 +122,7 @@ final class Account: ObservableObject {
     @Published var busy = false
     @Published var message: String?
 
-    var email: String { Backend.session?.email ?? "" }
+    var email: String { Backend.shownLogin(Backend.session?.email ?? "") }
     var isManager: Bool { profile?.role == "manager" }
 
     init() {

@@ -98,8 +98,8 @@ private struct SignInForm: View {
                         TextField("Company or fleet name", text: $fleetName).textContentType(.organizationName)
                     }
                 }
-                TextField("Email", text: $email)
-                    .textContentType(.emailAddress).keyboardType(.emailAddress)
+                TextField(manager || creating ? "Email" : "Driver ID or email", text: $email)
+                    .textContentType(.username).keyboardType(manager || creating ? .emailAddress : .asciiCapable)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 SecureField("Password", text: $password)
                     .textContentType(creating ? .newPassword : .password)
@@ -126,14 +126,21 @@ private struct SignInForm: View {
                 Text(creating
                      ? "Password: at least 6 characters."
                      : (manager ? "Use the same account as the Carlume web portal."
-                                : "Your manager gives you a vehicle code after you sign in."))
+                                : "Use the driver ID and password your manager gave you."))
             }
 
             Section {
-                Button(creating ? "I already have an account" : "Create an account") { creating.toggle() }
+                if manager {
+                    Button(creating ? "I already have an account" : "Create a manager account") { creating.toggle() }
+                }
                 if !creating {
-                    Button("Forgot password") { Task { await account.resetPassword(email: email) } }
-                        .disabled(email.isEmpty)
+                    if manager || email.contains("@") {
+                        Button("Forgot password") { Task { await account.resetPassword(email: email) } }
+                            .disabled(email.isEmpty)
+                    } else {
+                        Text("Forgot your password? Ask your manager to set a new one.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
