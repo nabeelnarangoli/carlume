@@ -148,13 +148,15 @@ enum DocReminders {
     private static let prefix = "carlume.doc."
 
     static func schedule(_ docs: [FleetDocument], ownerName: (FleetDocument) -> String) {
+        // Work out the names now: the callback below runs later, after this function returns.
+        let names = Dictionary(docs.map { ($0.id, ownerName($0)) }, uniquingKeysWith: { a, _ in a })
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { pending in
             center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix(prefix) })
             var requests: [(Date, UNNotificationRequest)] = []
             for d in docs {
                 guard let expiry = d.expiry else { continue }
-                let who = ownerName(d)
+                let who = names[d.id] ?? ""
                 let early = Calendar.current.date(byAdding: .day, value: -d.remind_days, to: expiry) ?? expiry
                 for (when, tag, body) in [
                     (early, "soon", "\(d.name) for \(who) expires on \(expiry.formatted(date: .abbreviated, time: .omitted)). Time to renew."),
