@@ -12,6 +12,12 @@ struct DashboardView: View {
     @ObservedObject private var layout = DashLayout.shared
     @ObservedObject private var vehicles = VehicleStore.shared
     @ObservedObject private var account = Account.shared
+    @Environment(\.viewerClose) private var viewerClose
+    @Environment(\.viewerDetails) private var viewerDetails
+
+    /// Set when a manager is looking at a fleet vehicle; nil on the phone in the car.
+    private var remote: RemoteInfo? { engine.remote }
+    private var profile: VehicleProfile { remote?.profile ?? vehicles.profile }
 
     @AppStorage(AppSettings.coolantWarn) private var coolantWarn = 108.0
     @AppStorage(AppSettings.coolantDanger) private var coolantDanger = 115.0
@@ -26,11 +32,11 @@ struct DashboardView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
-                    if account.mode == .driver && account.myVehicle != nil {
+                    if remote == nil && account.mode == .driver && account.myVehicle != nil {
                         ShiftCard()
                         DriverRecordsRow()
                     }
-                    if !vehicles.profile.created {
+                    if remote == nil && !vehicles.profile.created {
                         Button { showSettings = true } label: {
                             Label("Create your vehicle in Settings to see its name with the battery and fuel up here.",
                                   systemImage: "plus.circle")
@@ -76,8 +82,13 @@ struct DashboardView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { showArrange = true } label: { Label("Arrange", systemImage: "square.grid.2x2") }
                 }
+                ViewerCloseButton(close: viewerClose)
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                    if let viewerDetails {
+                        NavigationLink { viewerDetails } label: { Label("Fleet details", systemImage: "list.bullet.clipboard") }
+                    } else {
+                        Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                    }
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -96,13 +107,13 @@ struct DashboardView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(vehicles.profile.created ? vehicles.profile.displayName : "Carlume")
+                Text(profile.created ? profile.displayName : "Carlume")
                     .font(.largeTitle.bold())
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
                 statusRow
             }
-            if vehicles.profile.created {
+            if profile.created {
                 HStack(spacing: 8) {
                     batteryChip
                     fuelChip
@@ -114,7 +125,7 @@ struct DashboardView: View {
 
     /// Odometer with the next service under it. The thin bar fills up towards the service.
     private var odometerChip: some View {
-        let p = vehicles.profile
+        let p = profile
         let s = p.service
         let caption: String
         if p.odometerKm == nil {
@@ -124,7 +135,7 @@ struct DashboardView: View {
         } else {
             caption = s.short
         }
-        return Button { showSettings = true } label: {
+        return Button { if remote == nil { showSettings = true } } label: {
             HeaderChip(icon: s.state == .unknown ? "road.lanes" : "wrench.and.screwdriver.fill",
                        tint: s.state == .unknown ? .blue : s.color,
                        value: p.odometerKm.map { ServiceStatus.km($0) } ?? "– km",
@@ -157,7 +168,7 @@ struct DashboardView: View {
         let pct = value("fuel_level")
         let low = (pct ?? 100) < 12
         var caption = pct == nil ? "Fuel" : (low ? "Low fuel" : "Fuel")
-        if let p = pct, let tank = vehicles.profile.tankLitres {
+        if let p = pct, let tank = profile.tankLitres {
             caption = "≈ \(Int((p / 100 * tank).rounded())) L"
         }
         return HeaderChip(icon: "fuelpump.fill", tint: low ? .red : .orange,
@@ -179,7 +190,7 @@ struct DashboardView: View {
     }
 
     private var visibleCards: [DashCard] {
-        layout.order.filter { available($0) && !layout.isHidden($0, vehicleCreated: vehicles.profile.created) }
+        layout.order.filter { available($0) && !layout.isHidden($0, vehicleCreated: profile.created) }
     }
 
     /// Wide cards get a row each; the others pair up two to a row in the chosen order.
@@ -260,36 +271,59 @@ struct DashboardView: View {
 
     private var statusRow: some View {
         HStack(spacing: 10) {
-            if engine.enginePaused {
-                Image(systemName: "moon.zzz.fill").foregroundStyle(.indigo)
-            } else if engine.connected {
-                Circle().fill(Color.green).frame(width: 10, height: 10).pulsing(true)
+            if let r = remote {
+                if r.fresh && engine.connected {
+                    Circle().fill(Color.green).frame(width: 10, height: 10).pulsing(true)
+                } else {
+                    Image(systemName: "clock").foregroundStyle(.secondary)
+                }
+                Text(remoteStatus(r))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .lineLimit(2)
             } else {
-                Radar()
+                if engine.enginePaused {
+                    Image(systemName: "moon.zzz.fill").foregroundStyle(.indigo)
+                } else if engine.connected {
+                    Circle().fill(Color.green).frame(width: 10, height: 10).pulsing(true)
+                } else {
+                    Radar()
+                }
+                Text(engine.enginePaused ? engine.status + (engine.demoMode ? " (demo)" : "")
+                     : engine.connected ? (engine.demoMode ? "Live (demo)" : "Live")
+                     : (engine.demoMode ? engine.status : (engine.usesWiFi ? wifi.state : ble.state)))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
-            Text(engine.enginePaused ? engine.status + (engine.demoMode ? " (demo)" : "")
-                 : engine.connected ? (engine.demoMode ? "Live (demo)" : "Live")
-                 : (engine.demoMode ? engine.status : (engine.usesWiFi ? wifi.state : ble.state)))
-                .font(.subheadline).foregroundStyle(.secondary)
-                .lineLimit(2)
         }
+    }
+
+    /// For the manager: how fresh the driver's data is.
+    private func remoteStatus(_ r: RemoteInfo) -> String {
+        guard let t = r.updated else { return "No data from the driver's phone yet" }
+        let ago = t.formatted(.relative(presentation: .named))
+        if r.fresh && engine.enginePaused { return "Engine off · updated \(ago)" }
+        if r.fresh && engine.connected { return "Live from the driver's phone · updated \(ago)" }
+        return "Not live now · last update \(ago)"
     }
 
     private var pausedRow: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Engine off, so the app has stopped asking the car for data", systemImage: "moon.zzz.fill")
+            Label(remote == nil ? "Engine off, so the app has stopped asking the car for data" : "Engine off",
+                  systemImage: "moon.zzz.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.indigo)
-            Text("This lets the car's computers sleep and saves its battery. The reader's battery voltage is checked every 30 seconds, and reading starts again by itself when the engine starts. Values below are from just before the engine stopped.")
+            Text(remote == nil
+                 ? "This lets the car's computers sleep and saves its battery. The reader's battery voltage is checked every 30 seconds, and reading starts again by itself when the engine starts. Values below are from just before the engine stopped."
+                 : "Values below are from just before the engine stopped. They update again when the driver starts the engine.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            HStack {
+            if remote == nil { HStack {
                 Button("Check now") { engine.checkEngineNow() }
                 Button("Read anyway (5 min)") { engine.readWhileEngineOff() }
                     .disabled(!engine.connected)
             }
             .buttonStyle(.bordered)
-            .font(.caption)
+            .font(.caption) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -317,15 +351,22 @@ struct DashboardView: View {
     private var waiting: some View {
         VStack(spacing: 14) {
             Radar().scaleEffect(2.2).frame(height: 90)
-            Text(engine.demoMode ? "Starting the demo…" :
-                 (engine.usesWiFi ? "Plug in the Wi-Fi reader, switch the car on and join the reader's Wi-Fi in iPhone Settings." :
-                    (ble.hasSavedReader ? "Plug in the reader, switch the car on and press the reader's button if it has one." :
-                    "Tap the gear button above and choose your reader first.")))
+            Text(waitingText)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 30)
+    }
+
+    private var waitingText: String {
+        if remote != nil {
+            return "No live data from this vehicle yet. It shows here once the driver's phone is connected to the car with Carlume open."
+        }
+        if engine.demoMode { return "Starting the demo…" }
+        if engine.usesWiFi { return "Plug in the Wi-Fi reader, switch the car on and join the reader's Wi-Fi in iPhone Settings." }
+        if ble.hasSavedReader { return "Plug in the reader, switch the car on and press the reader's button if it has one." }
+        return "Tap the gear button above and choose your reader first."
     }
 
     // MARK: - Landscape: three columns of cards
@@ -388,10 +429,10 @@ struct DashboardView: View {
     }
 
     private var tripCard: some View {
-        let t = engine.trips.current ?? engine.trips.trips.last
-        let live = engine.trips.current != nil
+        let t: Trip? = remote != nil ? remote?.trip : (engine.trips.current ?? engine.trips.trips.last)
+        let live: Bool = remote != nil ? (remote?.tripLive ?? false) : (engine.trips.current != nil)
         return NavigationLink {
-            TripsView()
+            if remote == nil { TripsView() } else { Text("The full trip list for this vehicle is in Fleet details.").foregroundStyle(.secondary) }
         } label: {
             Card(title: live ? "This trip" : "Last trip", icon: "road.lanes", tint: .indigo) {
                 if let t {
@@ -406,7 +447,7 @@ struct DashboardView: View {
                         Text(f).font(.caption)
                     }
                 } else {
-                    Text("Your drives and their scores show here.").font(.caption).foregroundStyle(.secondary)
+                    Text(remote == nil ? "Your drives and their scores show here." : "No trips sent yet.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -414,30 +455,35 @@ struct DashboardView: View {
     }
 
     private var healthCard: some View {
-        let b = engine.battery
-        let tint: Color = b.grade == .weak ? .red : (b.grade == .fair ? .orange : (b.grade == .good ? .green : .secondary))
-        return Card(title: "Battery health", icon: "minus.plus.batteryblock", tint: tint, alert: b.grade == .weak) {
-            Text(b.grade.rawValue).font(.title3.bold()).foregroundStyle(b.grade == .unknown ? Color.secondary : tint)
-            if let v = b.latestResting {
+        let grade = remote?.batteryGrade ?? engine.battery.grade
+        let resting: Double? = remote != nil ? remote?.batteryResting : engine.battery.latestResting
+        let usual: Double? = remote != nil ? remote?.usualRunning : engine.learner.usualRunning
+        let tint: Color = grade == .weak ? .red : (grade == .fair ? .orange : (grade == .good ? .green : .secondary))
+        return Card(title: "Battery health", icon: "minus.plus.batteryblock", tint: tint, alert: grade == .weak) {
+            Text(grade.rawValue).font(.title3.bold()).foregroundStyle(grade == .unknown ? Color.secondary : tint)
+            if let v = resting {
                 Text(String(format: "Rests at %.2f V", v)).font(.caption)
             }
-            Text(engine.learner.usualRunning.map { "Usually runs at \(Units.tempText($0))" } ?? "Learning this car's normal")
+            Text(usual.map { "Usually runs at \(Units.tempText($0))" } ?? "Learning this car's normal")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
     private var serviceCard: some View {
-        let p = vehicles.profile
+        let p = profile
         let s = p.service
         return Card(title: "Next service", icon: "wrench.and.screwdriver", tint: s.state == .unknown ? .blue : s.color,
                     alert: s.state == .due) {
             if s.state == .unknown {
-                Text(p.odometerKm == nil
+                Text(remote != nil ? "The driver hasn't added the last service on their phone yet."
+                     : p.odometerKm == nil
                      ? "Add the odometer and your last service in Settings > Your vehicle."
                      : "Add your last service in Settings > Your vehicle.")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("Add it") { showSettings = true }
-                    .font(.caption.bold())
+                if remote == nil {
+                    Button("Add it") { showSettings = true }
+                        .font(.caption.bold())
+                }
             } else {
                 if let k = s.kmLeft {
                     Text(k <= 0 ? "\(ServiceStatus.km(-k)) over" : ServiceStatus.km(k))

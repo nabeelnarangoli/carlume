@@ -5,6 +5,7 @@ import SwiftUI
 struct DataView: View {
     @ObservedObject private var region = RegionStore.shared   // redraw when units or country change
     @EnvironmentObject var engine: MonitorEngine
+    @Environment(\.viewerClose) private var viewerClose
 
     var body: some View {
         NavigationStack {
@@ -58,6 +59,7 @@ struct DataView: View {
                 }
             }
             .navigationTitle("All data")
+            .toolbar { ViewerCloseButton(close: viewerClose) }
         }
     }
 

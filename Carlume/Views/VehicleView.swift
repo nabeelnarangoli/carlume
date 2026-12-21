@@ -20,7 +20,8 @@ struct VehicleView: View {
     @EnvironmentObject var engine: MonitorEngine
     @StateObject private var car = Car3DController()
     @ObservedObject private var vehicles = VehicleStore.shared
-    private var profile: VehicleProfile { vehicles.profile }
+    private var profile: VehicleProfile { engine.remote?.profile ?? vehicles.profile }
+    @Environment(\.viewerClose) private var viewerClose
     @State private var selected: CarPart?
     @State private var showSetup = false
     @AppStorage("car3dXray") private var xray = true
@@ -58,8 +59,12 @@ struct VehicleView: View {
             .navigationTitle(profile.created ? profile.displayName : profile.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ViewerCloseButton(close: viewerClose)
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showSetup = true } label: { Label("Vehicle", systemImage: "car.badge.gearshape") }
+                    // Only on the phone in the car: the manager's copy can't change the driver's vehicle.
+                    if engine.remote == nil {
+                        Button { showSetup = true } label: { Label("Vehicle", systemImage: "car.badge.gearshape") }
+                    }
                 }
             }
             .sheet(isPresented: $showSetup) {
@@ -73,8 +78,12 @@ struct VehicleView: View {
                     .presentationDetents([.medium, .large])
                     .environmentObject(engine)
             }
-            .onAppear(perform: push)
-            .onReceive(vehicles.$profile.dropFirst()) { car.setProfile($0) }
+            .onAppear {
+                if let p = engine.remote?.profile { car.setProfile(p) }
+                push()
+            }
+            .onReceive(vehicles.$profile.dropFirst()) { if engine.remote == nil { car.setProfile($0) } }
+            .onChange(of: engine.remote?.profile) { _, p in if let p { car.setProfile(p) } }
             .onReceive(tick) { _ in push() }
             .onChange(of: selected) { _, _ in push() }
             .onChange(of: xray) { _, _ in push() }

@@ -177,7 +177,7 @@ const pages = {
     if (!(await needFleet())) return;
     const { data: vehicles } = await db.from("vehicles").select("*").eq("fleet_id", state.fleet.id).order("name");
     const ids = (vehicles || []).map((v) => v.id);
-    const { data: statuses } = ids.length ? await db.from("vehicle_status").select("*").in("vehicle_id", ids) : { data: [] };
+    const { data: statuses } = ids.length ? await db.from("vehicle_status").select("vehicle_id,driver_id,updated_at,connected,engine_running,status,battery_v,fuel_pct,odometer_km,coolant_c,speed_kmh,mil_on,codes,next_service,service_state,battery_grade,last_trip").in("vehicle_id", ids) : { data: [] };
     const st = Object.fromEntries((statuses || []).map((s) => [s.vehicle_id, s]));
     const names = await driverNames();
     const today = await todayChecks(ids);

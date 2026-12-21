@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AlertsView: View {
     @EnvironmentObject var engine: MonitorEngine
+    @Environment(\.viewerClose) private var viewerClose
 
     var body: some View {
         NavigationStack {
@@ -26,11 +27,15 @@ struct AlertsView: View {
             }
             .navigationTitle("Alerts")
             .toolbar {
+                ViewerCloseButton(close: viewerClose)
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    NavigationLink {
-                        LogsView()
-                    } label: {
-                        Label("Logs", systemImage: "doc.text.magnifyingglass")
+                    // The logs are this phone's own files, so the manager's copy leaves them out.
+                    if engine.remote == nil {
+                        NavigationLink {
+                            LogsView()
+                        } label: {
+                            Label("Logs", systemImage: "doc.text.magnifyingglass")
+                        }
                     }
                 }
             }

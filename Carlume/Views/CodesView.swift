@@ -3,6 +3,7 @@ import SwiftUI
 struct CodesView: View {
     @ObservedObject private var region = RegionStore.shared   // redraw when units or country change
     @EnvironmentObject var engine: MonitorEngine
+    @Environment(\.viewerClose) private var viewerClose
     @State private var share: SharePayload?
     @State private var making = false
 
@@ -79,7 +80,9 @@ struct CodesView: View {
             }
             .navigationTitle("Fault codes")
             .toolbar {
+                ViewerCloseButton(close: viewerClose)
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    if engine.remote == nil {
                     Button {
                         making = true
                         DispatchQueue.main.async {
@@ -88,6 +91,7 @@ struct CodesView: View {
                         }
                     } label: {
                         if making { ProgressView() } else { Label("Report for mechanic", systemImage: "doc.richtext") }
+                    }
                     }
                 }
             }

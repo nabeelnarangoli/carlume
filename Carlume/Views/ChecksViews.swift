@@ -8,7 +8,7 @@ struct InspectionView: View {
     @ObservedObject private var vehicles = VehicleStore.shared
 
     private var rule: InspectionRule {
-        InspectionRule.forCountry(region.countryCode, modelYear: Int(vehicles.profile.year))
+        InspectionRule.forCountry(region.countryCode, modelYear: Int((engine.remote?.profile ?? vehicles.profile).year))
     }
     private var readiness: Readiness? { Readiness(engine.monitorBytes) }
     private var stored: Int { engine.codes.filter { $0.kind == "stored" }.count }
@@ -115,6 +115,7 @@ struct UsedCarCheckView: View {
 /// Looks up safety recalls in the US government's public database (NHTSA). Only the
 /// make, model and year go out, never the VIN or anything else.
 struct RecallsView: View {
+    @EnvironmentObject var engine: MonitorEngine
     @ObservedObject private var vehicles = VehicleStore.shared
     @ObservedObject private var region = RegionStore.shared
     @State private var loading = false
@@ -132,7 +133,7 @@ struct RecallsView: View {
     }
     private struct Answer: Decodable { let results: [Recall]? }
 
-    private var p: VehicleProfile { vehicles.profile }
+    private var p: VehicleProfile { engine.remote?.profile ?? vehicles.profile }
 
     var body: some View {
         List {

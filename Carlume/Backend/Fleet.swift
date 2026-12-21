@@ -61,6 +61,11 @@ struct VehicleStatus: Codable {
     var service_state: String?
     var battery_grade: String?
     var last_trip: TripSummary?
+    /// Everything the driver's screens show. Only loaded for the manager's live view.
+    var live: LiveSnapshot?
+
+    /// The columns for lists, without the big `live` part.
+    static let listColumns = "vehicle_id,driver_id,updated_at,connected,engine_running,status,battery_v,fuel_pct,odometer_km,coolant_c,speed_kmh,mil_on,codes,next_service,service_state,battery_grade,last_trip"
 
     var color: Color { status == "urgent" ? .red : (status == "warning" ? .orange : .green) }
     var stale: Bool { Date().timeIntervalSince(updated_at) > 15 * 60 }
@@ -305,7 +310,9 @@ final class FleetSync {
     func tick(engine: MonitorEngine) {
         guard vehicleID != nil, !engine.demoMode else { return }
         ShiftStore.shared.remindIfNeeded(engineRunning: (engine.values["rpm"]?.value ?? 0) > 400 && !engine.enginePaused)
-        if Date().timeIntervalSince(lastSent) >= 60 { sendStatus(engine: engine) }
+        // Every 10 seconds while driving, so the manager's live view keeps up; once a minute otherwise.
+        let running = (engine.values["rpm"]?.value ?? 0) > 400 && !engine.enginePaused
+        if Date().timeIntervalSince(lastSent) >= (running ? 10 : 60) { sendStatus(engine: engine) }
         if let t = engine.trips.trips.last, t.id != lastTripSent, Date().timeIntervalSince(t.end) < 3600 {
             lastTripSent = t.id
             sendTrip(t)
@@ -336,7 +343,8 @@ final class FleetSync {
             next_service: s.state == .unknown ? nil : s.short,
             service_state: s.state == .unknown ? nil : "\(s.state)",
             battery_grade: engine.battery.grade == .unknown ? nil : engine.battery.grade.rawValue,
-            last_trip: last)
+            last_trip: last,
+            live: LiveSnapshot(engine: engine))
         sending = true
         Task {
             defer { self.sending = false }

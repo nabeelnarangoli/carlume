@@ -36,7 +36,7 @@ final class FleetStore: ObservableObject {
             vehicles = try await Backend.select("vehicles?select=*&fleet_id=eq.\(f.id)&order=name", as: FleetVehicle.self)
             let ids = vehicles.map(\.id).joined(separator: ",")
             if !ids.isEmpty {
-                let st = try await Backend.select("vehicle_status?select=*&vehicle_id=in.(\(ids))", as: VehicleStatus.self)
+                let st = try await Backend.select("vehicle_status?select=\(VehicleStatus.listColumns)&vehicle_id=in.(\(ids))", as: VehicleStatus.self)
                 status = Dictionary(uniqueKeysWithValues: st.map { ($0.vehicle_id, $0) })
                 alerts = try await Backend.select("alerts?select=id,vehicle_id,created_at,level,message,advice&vehicle_id=in.(\(ids))&order=created_at.desc&limit=100",
                                                   as: FleetAlert.self)
@@ -122,6 +122,7 @@ struct FleetVehiclesView<Header: View>: View {
     @ObservedObject var store: FleetStore
     @ObservedObject private var region = RegionStore.shared
     let fleetPicker: Header
+    @State private var watching: FleetVehicle?
 
     var body: some View {
         List {
@@ -142,18 +143,23 @@ struct FleetVehiclesView<Header: View>: View {
                 }
             }
             ForEach(store.vehicles) { v in
-                NavigationLink {
-                    FleetVehicleDetailView(store: store, vehicle: v)
-                } label: {
-                    VehicleRow(vehicle: v, status: store.status[v.id],
-                               driver: v.driver_id.flatMap { store.drivers[$0] },
-                               checks: store.todayChecks[v.id] ?? [])
+                // Opens the same screens the driver sees, with Fleet details one tap away.
+                Button { watching = v } label: {
+                    HStack {
+                        VehicleRow(vehicle: v, status: store.status[v.id],
+                                   driver: v.driver_id.flatMap { store.drivers[$0] },
+                                   checks: store.todayChecks[v.id] ?? [])
+                        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
             if let e = store.error { Text(e).font(.footnote).foregroundStyle(.orange) }
         }
         .navigationTitle(store.fleet?.name ?? "Fleet")
         .refreshable { await store.load(store.fleet) }
+        .fullScreenCover(item: $watching) { v in FleetLiveView(store: store, vehicle: v) }
     }
 
     private func summary(_ n: String, _ label: String, _ color: Color) -> some View {

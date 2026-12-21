@@ -74,8 +74,10 @@ create table if not exists public.vehicle_status (
   next_service text,
   service_state text,
   battery_grade text,
-  last_trip jsonb
+  last_trip jsonb,
+  live jsonb                                    -- everything the driver's screens show, for the manager's live view
 );
+alter table public.vehicle_status add column if not exists live jsonb;
 
 create table if not exists public.trips (
   id uuid primary key,

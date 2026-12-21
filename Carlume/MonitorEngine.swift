@@ -48,9 +48,12 @@ final class MonitorEngine: ObservableObject {
     /// Engine off: the app stops asking the car for data and only reads the reader's own
     /// voltage now and then (ATRV, which never goes out on the car's network).
     @Published private(set) var enginePaused = false
+    /// Set only on a manager's copy of a fleet vehicle's screens (see `viewer`). Nil on the phone in the car.
+    @Published private(set) var remote: RemoteInfo?
 
-    let ble = BLELink()
-    let wifi = WiFiLink()
+    // Made only when first used, so a manager's copy never opens Bluetooth or Wi-Fi.
+    lazy var ble = BLELink()
+    lazy var wifi = WiFiLink()
     private var elm: ELM327?
     private var demo: DemoTransport?
     private var session = 0
@@ -93,7 +96,7 @@ final class MonitorEngine: ObservableObject {
     // MARK: - Start / stop
 
     func start() {
-        guard !started else { return }
+        guard !started, remote == nil else { return }
         started = true
         notifier.requestPermission()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkServiceNow() }
@@ -826,5 +829,57 @@ final class MonitorEngine: ObservableObject {
     func sendTestNotification() {
         notifier.notify(key: "test", title: "\(notificationName): test",
                         body: "If you can read this, alerts will reach you.", level: .danger, force: true)
+    }
+}
+
+
+// MARK: - A manager's copy of a fleet vehicle's screens
+
+extension MonitorEngine {
+    /// A separate engine for the manager's live view. It never starts, never opens Bluetooth or
+    /// Wi-Fi and never talks to any car: it only shows what the driver's phone last sent.
+    static func viewer(vehicle: FleetVehicle) -> MonitorEngine {
+        let e = MonitorEngine()
+        var p = VehicleProfile()
+        p.name = vehicle.name
+        if !vehicle.make.isEmpty { p.make = vehicle.make }
+        if !vehicle.model.isEmpty { p.model = vehicle.model }
+        if !vehicle.year.isEmpty { p.year = vehicle.year }
+        if !vehicle.vin.isEmpty { p.vin = vehicle.vin }
+        p.created = true
+        e.remote = RemoteInfo(name: vehicle.name, profile: p)
+        e.status = "Waiting for the driver's phone"
+        return e
+    }
+
+    /// Shows what the driver's phone sent. Raises no notifications and sends nothing anywhere.
+    func apply(_ s: LiveSnapshot, updated: Date) {
+        guard var r = remote else { return }
+        values = s.values.mapValues { Reading(name: $0.name, unit: $0.unit, value: $0.value, note: $0.note, time: updated) }
+        codes = s.codes.map { DTCInfo(code: $0.code, kind: $0.kind, text: $0.text,
+                                      severity: Severity(rawValue: $0.severity) ?? .medium, advice: $0.advice) }
+        codesChecked = s.codesChecked
+        milOn = s.milOn
+        monitorBytes = s.monitorBytes.map { $0.compactMap { UInt8(exactly: $0) } }
+        active = s.active.mapValues { Finding(level: AlertLevel(rawValue: $0.level) ?? .warning, message: $0.message, advice: $0.advice) }
+        alerts = s.alerts.map { AlertItem(time: $0.time, level: AlertLevel(rawValue: $0.level) ?? .warning,
+                                          message: $0.message, advice: $0.advice) }
+        vehicleInfo = s.vehicleInfo
+        freezeCode = s.freezeCode
+        freezeFrame = s.freezeFrame.map { FreezeItem(name: $0.name, value: $0.value) }
+        supported = Set(s.supported.compactMap { UInt8(exactly: $0) })
+        supportChecked = s.supportChecked
+        r.updated = updated
+        let fresh = Date().timeIntervalSince(updated) < 3 * 60
+        connected = s.connected && fresh
+        enginePaused = s.paused && fresh
+        status = s.status
+        if let p = s.profile { r.profile = p }
+        r.trip = s.trip
+        r.tripLive = s.tripLive && fresh
+        r.batteryGrade = s.batteryGrade.flatMap { BatteryHealth.Grade(rawValue: $0) } ?? .unknown
+        r.batteryResting = s.batteryResting
+        r.usualRunning = s.usualRunning
+        remote = r
     }
 }
