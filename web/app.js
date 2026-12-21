@@ -75,7 +75,8 @@ function drawNav() {
     return;
   }
   nav.innerHTML =
-    (state.fleet ? link("#/dashboard", "Vehicles") + link("#/checks", "Daily checks") + link("#/alerts", "Alerts") + link("#/trips", "Trips") +
+    (state.fleet ? link("#/dashboard", "Vehicles") + link("#/checks", "Daily checks") + link("#/attendance", "Attendance") + link("#/incidents", "Incidents") +
+      link("#/documents", "Documents") + link("#/alerts", "Alerts") + link("#/trips", "Trips") +
       link("#/drivers", "Drivers") + link("#/billing", "Plan") : link("#/start", "Start a fleet")) +
     (state.admin ? link("#/admin", "Admin") : "") +
     `<button id="signout">Sign out</button>`;
@@ -345,6 +346,162 @@ const pages = {
       };
     };
     draw();
+  },
+
+  async "/incidents"(q) {
+    if (!(await needFleet())) return;
+    const vehicles = await fleetVehicles();
+    const names = await driverNames();
+    const filter = q.get("show") || "open";
+    let query = db.from("incidents").select("*").eq("fleet_id", state.fleet.id).order("happened_at", { ascending: false }).limit(300);
+    if (filter === "open") query = query.neq("status", "resolved");
+    if (filter === "resolved") query = query.eq("status", "resolved");
+    const { data } = await query;
+    const tabs = [["open", "Open"], ["resolved", "Resolved"], ["all", "All"]].map(([k, t]) =>
+      `<button class="${k === filter ? "on" : ""}" data-show="${k}">${t}</button>`).join("");
+    app.innerHTML = `${fleetHeader("Incidents")}
+      <div class="spread"><div class="tabs">${tabs}</div><button class="btn" id="newIncident">Report an incident</button></div>
+      <div id="incidentForm"></div>
+      <div class="panel">${(data || []).length ? `<table><tr><th>When</th><th></th><th>What</th><th>Vehicle</th><th>Driver</th><th>Status</th></tr>
+      ${data.map((i) => `<tr class="click" data-incident="${esc(i.id)}"><td>${when(i.happened_at)}</td>
+        <td>${i.kind === "accident" ? "💥 Accident" : "🔧 Issue"}</td>
+        <td><b>${esc(i.title)}</b> <span class="pill ${i.severity === "high" ? "warn" : ""}">${esc(i.severity)}</span>${i.photos?.length ? ` 📷 ${i.photos.length}` : ""}</td>
+        <td>${esc(vehicles[i.vehicle_id] || "–")}</td><td>${esc(names[i.driver_id] || names[i.reported_by] || "–")}</td>
+        <td><span class="pill ${i.status === "resolved" ? "good" : "warn"}">${statusText(i.status)}</span></td></tr>`).join("")}</table>`
+        : `<p class="muted">Nothing here. Drivers report issues and accidents from the Live screen of the app.</p>`}</div>`;
+    app.querySelectorAll("[data-show]").forEach((b) => (b.onclick = () => (location.hash = "#/incidents?show=" + b.dataset.show)));
+    app.querySelectorAll("tr[data-incident]").forEach((tr) => (tr.onclick = () => (location.hash = "#/incident/" + tr.dataset.incident)));
+    document.getElementById("newIncident").onclick = () => incidentForm(vehicles);
+  },
+
+  async "/incident"(q, id) {
+    if (!(await needFleet())) return;
+    const { data: i, error } = await db.from("incidents").select("*").eq("id", id).single();
+    if (error) throw error;
+    const vehicles = await fleetVehicles();
+    const names = await driverNames();
+    const urls = await Promise.all((i.photos || []).map(async (p) =>
+      (await db.storage.from("fleet-files").createSignedUrl(p, 3600)).data?.signedUrl));
+    app.innerHTML = `<p><a href="#/incidents">← Incidents</a></p>
+      <div class="check-hero ${i.kind === "accident" ? "in" : "out"}"><div class="check-icon">${i.kind === "accident" ? "💥" : "🔧"}</div>
+        <div><h1>${esc(i.title)}</h1><p>${i.kind === "accident" ? "Accident" : "Issue"} · ${when(i.happened_at)} · ${esc(vehicles[i.vehicle_id] || "no vehicle")}
+        · ${esc(names[i.driver_id] || names[i.reported_by] || "")}</p></div></div>
+      <div class="grid">${stat(esc(i.severity), "How serious")}${stat(statusText(i.status), "Status")}
+        ${stat(km(i.odometer_km), "Odometer")}${i.kind === "accident" ? stat(i.injuries ? "Yes" : "No", "Injuries") : ""}</div>
+      <div class="panel">
+        ${i.description ? `<p>${esc(i.description)}</p>` : ""}
+        ${i.location ? `<p><b>Where:</b> ${esc(i.location)}</p>` : ""}
+        ${i.other_party ? `<p><b>Other party:</b> ${esc(i.other_party)}</p>` : ""}
+        ${i.police_report ? `<p><b>Police report:</b> ${esc(i.police_report)}</p>` : ""}
+        ${urls.filter(Boolean).length ? `<div class="photos">${urls.filter(Boolean).map((u) =>
+          `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="Incident photo"></a>`).join("")}</div>` : ""}
+      </div>
+      <h2>Follow-up</h2>
+      <div class="panel"><form id="follow">
+        <label>Status</label><select name="status">${["open", "in_progress", "resolved"].map((s) =>
+          `<option value="${s}" ${s === i.status ? "selected" : ""}>${statusText(s)}</option>`).join("")}</select>
+        <label>Note for the driver and the record</label><textarea name="manager_note" rows="3">${esc(i.manager_note)}</textarea>
+        <p class="row"><button class="btn">Save</button><span id="saved" class="muted small"></span></p></form></div>`;
+    document.getElementById("follow").onsubmit = async (e) => {
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target));
+      const { error } = await db.from("incidents").update(f).eq("id", id);
+      document.getElementById("saved").textContent = error ? error.message : "Saved.";
+    };
+  },
+
+  async "/documents"(q) {
+    if (!(await needFleet())) return;
+    const tab = q.get("tab") || "drivers";
+    const { data: docs } = await db.from("documents").select("*").eq("fleet_id", state.fleet.id).order("expires_on", { ascending: true, nullsFirst: false });
+    const { data: vs } = await db.from("vehicles").select("id, name").eq("fleet_id", state.fleet.id).order("name");
+    const { data: members } = await db.from("fleet_members").select("user_id").eq("fleet_id", state.fleet.id).eq("role", "driver");
+    const names = await driverNames();
+    const owners = tab === "drivers"
+      ? (members || []).map((m) => ({ id: m.user_id, name: names[m.user_id] || "Driver", type: "driver" }))
+      : (vs || []).map((v) => ({ id: v.id, name: v.name, type: "vehicle" }));
+    const ownerName = (d) => d.owner_type === "vehicle" ? ((vs || []).find((v) => v.id === d.vehicle_id)?.name || "Vehicle") : (names[d.driver_id] || "Driver");
+    const due = (docs || []).filter((d) => ["soon", "expired"].includes(docState(d)));
+    const tabs = [["drivers", "Drivers"], ["vehicles", "Vehicles"]].map(([k, t]) =>
+      `<button class="${k === tab ? "on" : ""}" data-tab="${k}">${t}</button>`).join("");
+    app.innerHTML = `${fleetHeader("Documents")}
+      ${due.length ? `<div class="panel"><h3 style="margin-top:0">⚠️ Need renewing</h3><table>${due.map((d) => docRow(d, ownerName(d))).join("")}</table></div>` : ""}
+      <div class="tabs">${tabs}</div><div id="docForm"></div>
+      ${owners.length ? owners.map((o) => {
+        const mine = (docs || []).filter((d) => o.type === "driver" ? (d.owner_type === "driver" && d.driver_id === o.id) : (d.owner_type === "vehicle" && d.vehicle_id === o.id));
+        return `<div class="panel"><div class="spread"><h3 style="margin:0">${o.type === "driver" ? "👤" : "🚗"} ${esc(o.name)}</h3>
+          <button class="ghost" data-add="${esc(o.id)}" data-type="${o.type}" data-name="${esc(o.name)}">+ Add document</button></div>
+          ${mine.length ? `<table>${mine.map((d) => docRow(d, null)).join("")}</table>` : `<p class="muted small">No documents yet.</p>`}</div>`;
+      }).join("") : `<div class="panel"><p class="muted">No ${tab} yet.</p></div>`}`;
+    app.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => (location.hash = "#/documents?tab=" + b.dataset.tab)));
+    app.querySelectorAll("[data-add]").forEach((b) => (b.onclick = () => docForm({ id: b.dataset.add, type: b.dataset.type, name: b.dataset.name })));
+    app.querySelectorAll("[data-open]").forEach((b) => (b.onclick = async () => {
+      const { data } = await db.storage.from("fleet-files").createSignedUrl(b.dataset.open, 600);
+      if (data?.signedUrl) window.open(data.signedUrl, "_blank", "noopener");
+    }));
+    app.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Delete this document and its saved copy? This can't be undone.")) return;
+      const d = (docs || []).find((x) => x.id === b.dataset.del);
+      await db.from("documents").delete().eq("id", d.id);
+      if (d.file_path) await db.storage.from("fleet-files").remove([d.file_path]);
+      route();
+    }));
+  },
+
+  async "/attendance"(q) {
+    if (!(await needFleet())) return;
+    const today = new Date();
+    const first = new Date(today.getFullYear(), today.getMonth(), 1);
+    const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const from = q.get("from") || iso(first), to = q.get("to") || iso(today), who = q.get("driver") || "";
+    const vehicles = await fleetVehicles();
+    const ids = Object.keys(vehicles);
+    const names = await driverNames();
+    const start = new Date(from + "T00:00:00"), end = new Date(new Date(to + "T00:00:00").getTime() + 86400000);
+    const { data } = ids.length ? await db.from("vehicle_checks").select("id, vehicle_id, driver_id, kind, created_at, issue_count")
+      .in("vehicle_id", ids).gte("created_at", start.toISOString()).lt("created_at", end.toISOString()).order("created_at") : { data: [] };
+    const shifts = buildShifts(data || []).filter((s) => !who || s.driver === who);
+    const drivers = [...new Set(shifts.map((s) => s.driver))].sort((a, b) => (names[a] || "").localeCompare(names[b] || ""));
+    const dayKey = (s) => new Date(s.in || s.out).toDateString();
+    const hm = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`);
+    const t = (d) => (d ? new Date(d).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "–");
+    app.innerHTML = `${fleetHeader("Attendance")}
+      <form id="range" class="row" style="flex-wrap:wrap;align-items:flex-end;margin-bottom:14px">
+        <div><label class="small">From</label><input type="date" name="from" value="${esc(from)}"></div>
+        <div><label class="small">To</label><input type="date" name="to" value="${esc(to)}"></div>
+        <div><label class="small">Driver</label><select name="driver"><option value="">All drivers</option>
+          ${Object.entries(names).map(([id, n]) => `<option value="${esc(id)}" ${id === who ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></div>
+        <button class="btn">Show</button><button class="ghost" type="button" id="csv">Download spreadsheet (CSV)</button></form>
+      <div class="panel">${drivers.length ? `<table><tr><th>Driver</th><th>Days worked</th><th>Total time</th><th>Average day</th><th>Usual start</th><th>Missing check</th></tr>
+        ${drivers.map((d) => {
+          const mine = shifts.filter((s) => s.driver === d);
+          const days = new Set(mine.map(dayKey)).size;
+          const total = mine.reduce((n, s) => n + (s.minutes || 0), 0);
+          const starts = mine.filter((s) => s.in).map((s) => { const x = new Date(s.in); return x.getHours() * 60 + x.getMinutes(); }).sort((a, b) => a - b);
+          const median = starts.length ? starts[Math.floor(starts.length / 2)] : null;
+          const missing = mine.filter((s) => !s.in || !s.out).length;
+          return `<tr><td><b>${esc(names[d] || "Driver")}</b></td><td>${days}</td><td>${hm(total)}</td><td>${days ? hm(Math.round(total / days)) : "–"}</td>
+            <td>${median == null ? "–" : `${String(Math.floor(median / 60)).padStart(2, "0")}:${String(median % 60).padStart(2, "0")}`}</td>
+            <td>${missing ? `<span class="pill warn">${missing}</span>` : "0"}</td></tr>`;
+        }).join("")}</table>` : `<p class="muted">No check-ins in these dates.</p>`}</div>
+      <h2>Day by day</h2>
+      <div class="panel">${shifts.length ? `<table><tr><th>Date</th><th>Driver</th><th>Vehicle</th><th>Check-in</th><th>Check-out</th><th>Time</th></tr>
+        ${shifts.map((s) => `<tr><td>${new Date(s.in || s.out).toLocaleDateString()}</td><td>${esc(names[s.driver] || "Driver")}</td>
+          <td>${esc(vehicles[s.vehicle] || "")}</td><td>${t(s.in)}</td><td>${t(s.out)}</td>
+          <td>${s.minutes != null ? hm(s.minutes) : `<span class="pill warn">${s.out ? "No check-in" : "No check-out"}</span>`}</td></tr>`).join("")}</table>` : `<p class="muted">Nothing to show.</p>`}</div>`;
+    document.getElementById("range").onsubmit = (e) => {
+      e.preventDefault();
+      const f = new URLSearchParams(new FormData(e.target));
+      location.hash = "#/attendance?" + f.toString();
+    };
+    document.getElementById("csv").onclick = () => {
+      const rows = [["date", "driver", "vehicle", "check_in", "check_out", "hours", "problems_reported"]].concat(shifts.slice().reverse().map((s) => [
+        new Date(s.in || s.out).toISOString().slice(0, 10), names[s.driver] || "", vehicles[s.vehicle] || "",
+        s.in ? new Date(s.in).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "",
+        s.out ? new Date(s.out).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "",
+        s.minutes != null ? (s.minutes / 60).toFixed(2) : "", s.problems]));
+      downloadCSV(rows, `carlume-attendance-${from}-to-${to}.csv`);
+    };
   },
 
   async "/alerts"() {
@@ -630,6 +787,152 @@ function checksTable(checks, vehicles, names) {
 
 function bindCheckRows() {
   app.querySelectorAll("tr[data-check]").forEach((tr) => (tr.onclick = (e) => { e.stopPropagation(); location.hash = "#/check/" + tr.dataset.check; }));
+}
+
+const statusText = (s) => ({ open: "Open", in_progress: "Being handled", resolved: "Resolved" }[s] || s);
+
+function downloadCSV(rows, filename) {
+  const csv = rows.map((r) => r.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = filename;
+  a.click();
+}
+
+// Pairs each check-in with the same driver's next check-out (within 20 hours), like the app.
+function buildShifts(checks) {
+  const out = [], open = {};
+  for (const c of checks) {
+    if (!c.driver_id) continue;
+    const o = open[c.driver_id];
+    if (c.kind === "check_in") {
+      if (o) out.push({ driver: c.driver_id, vehicle: o.vehicle_id, in: o.created_at, out: null, minutes: null, problems: o.issue_count });
+      open[c.driver_id] = c;
+    } else if (o && new Date(c.created_at) - new Date(o.created_at) < 20 * 3600 * 1000) {
+      out.push({ driver: c.driver_id, vehicle: o.vehicle_id, in: o.created_at, out: c.created_at,
+        minutes: Math.round((new Date(c.created_at) - new Date(o.created_at)) / 60000), problems: o.issue_count + c.issue_count });
+      delete open[c.driver_id];
+    } else {
+      out.push({ driver: c.driver_id, vehicle: c.vehicle_id, in: null, out: c.created_at, minutes: null, problems: c.issue_count });
+    }
+  }
+  Object.values(open).forEach((o) => out.push({ driver: o.driver_id, vehicle: o.vehicle_id, in: o.created_at, out: null, minutes: null, problems: o.issue_count }));
+  return out.sort((a, b) => new Date(b.in || b.out) - new Date(a.in || a.out));
+}
+
+// Documents --------------------------------------------------------------------------------
+const DOC_KINDS = {
+  licence: ["🪪", "Driving licence"], emirates_id: ["🆔", "National ID"], passport: ["📕", "Passport"], visa: ["🌍", "Visa / residence"],
+  registration: ["🚗", "Vehicle registration"], insurance: ["🛡️", "Insurance"], inspection: ["✅", "Inspection / test"],
+  permit: ["📄", "Permit"], other: ["📁", "Other"],
+};
+const DRIVER_KINDS = ["licence", "emirates_id", "passport", "visa", "permit", "other"];
+const VEHICLE_KINDS = ["registration", "insurance", "inspection", "permit", "other"];
+
+function docState(d) {
+  if (!d.expires_on) return "none";
+  const days = Math.round((new Date(d.expires_on + "T00:00:00") - new Date(new Date().toDateString())) / 86400000);
+  if (days < 0) return "expired";
+  return days <= d.remind_days ? "soon" : "ok";
+}
+
+function docRow(d, owner) {
+  const [icon, kindName] = DOC_KINDS[d.kind] || DOC_KINDS.other;
+  const st = docState(d);
+  const days = d.expires_on ? Math.round((new Date(d.expires_on + "T00:00:00") - new Date(new Date().toDateString())) / 86400000) : null;
+  const label = st === "none" ? "No expiry" : st === "expired" ? `Expired ${-days} day${days === -1 ? "" : "s"} ago`
+    : st === "soon" ? `Expires in ${days} day${days === 1 ? "" : "s"}` : `Valid until ${new Date(d.expires_on).toLocaleDateString()}`;
+  return `<tr><td>${icon} <b>${esc(d.title || kindName)}</b>${owner ? ` <span class="muted small">· ${esc(owner)}</span>` : ""}</td>
+    <td class="small">${esc(d.number || "")}</td>
+    <td><span class="pill ${st === "ok" ? "good" : st === "none" ? "" : "warn"}">${label}</span></td>
+    <td class="row">${d.file_path ? `<button class="ghost" data-open="${esc(d.file_path)}">Open copy</button>` : ""}
+      <button class="danger" data-del="${esc(d.id)}">Delete</button></td></tr>`;
+}
+
+function docForm(owner) {
+  const kinds = owner.type === "driver" ? DRIVER_KINDS : VEHICLE_KINDS;
+  const box = document.getElementById("docForm");
+  const inAYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10);
+  box.innerHTML = `<div class="panel"><h3 style="margin-top:0">Add a document for ${esc(owner.name)}</h3>
+    <form id="newDoc" class="row" style="flex-wrap:wrap;align-items:flex-end">
+      <div><label class="small">Type</label><select name="kind">${kinds.map((k) => `<option value="${k}">${DOC_KINDS[k][0]} ${DOC_KINDS[k][1]}</option>`).join("")}</select></div>
+      <div><label class="small">Name (for Permit or Other)</label><input name="title"></div>
+      <div><label class="small">Number</label><input name="number"></div>
+      <div><label class="small">Issued</label><input type="date" name="issued_on"></div>
+      <div><label class="small">Expires</label><input type="date" name="expires_on" value="${inAYear}"></div>
+      <div><label class="small">Remind</label><select name="remind_days"><option value="7">1 week before</option><option value="14">2 weeks before</option>
+        <option value="30" selected>1 month before</option><option value="60">2 months before</option><option value="90">3 months before</option></select></div>
+      <div><label class="small">Copy (photo or PDF, up to 10 MB)</label><input type="file" name="file" accept="image/jpeg,image/png,application/pdf"></div>
+      <button class="btn">Save</button><button class="ghost" type="button" id="cancelDoc">Cancel</button>
+    </form></div>`;
+  box.scrollIntoView({ behavior: "smooth" });
+  document.getElementById("cancelDoc").onclick = () => (box.innerHTML = "");
+  document.getElementById("newDoc").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    const btn = e.target.querySelector("button"); btn.disabled = true; btn.textContent = "Saving…";
+    try {
+      let file_path = null;
+      if (f.file && f.file.size) {
+        if (f.file.size > 10485760) throw new Error("That file is over 10 MB.");
+        const ext = f.file.type === "application/pdf" ? "pdf" : f.file.type === "image/png" ? "png" : "jpg";
+        file_path = `${state.fleet.id}/${state.user.id}/${crypto.randomUUID()}.${ext}`;
+        const { error } = await db.storage.from("fleet-files").upload(file_path, f.file, { contentType: f.file.type });
+        if (error) throw error;
+      }
+      const { error } = await db.from("documents").insert({
+        fleet_id: state.fleet.id, owner_type: owner.type,
+        driver_id: owner.type === "driver" ? owner.id : null, vehicle_id: owner.type === "vehicle" ? owner.id : null,
+        kind: f.kind, title: ["other", "permit"].includes(f.kind) ? f.title : "", number: f.number,
+        issued_on: f.issued_on || null, expires_on: f.expires_on || null, remind_days: Number(f.remind_days),
+        file_path, created_by: state.user.id,
+      });
+      if (error) throw error;
+      route();
+    } catch (err) { alert(err.message); btn.disabled = false; btn.textContent = "Save"; }
+  };
+}
+
+// Incidents reported by a manager from the portal.
+function incidentForm(vehicles) {
+  const box = document.getElementById("incidentForm");
+  box.innerHTML = `<div class="panel"><h3 style="margin-top:0">Report an incident</h3><form id="newIncidentForm">
+    <div class="row" style="flex-wrap:wrap">
+      <div><label class="small">Type</label><select name="kind"><option value="issue">🔧 Issue</option><option value="accident">💥 Accident</option></select></div>
+      <div><label class="small">How serious</label><select name="severity"><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option></select></div>
+      <div><label class="small">Vehicle</label><select name="vehicle_id"><option value="">None</option>
+        ${Object.entries(vehicles).map(([id, n]) => `<option value="${esc(id)}">${esc(n)}</option>`).join("")}</select></div>
+      <div><label class="small">When</label><input type="datetime-local" name="happened_at" value="${new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)}"></div>
+    </div>
+    <label>Title</label><input name="title" required>
+    <label>Details</label><textarea name="description" rows="3"></textarea>
+    <label>Where</label><input name="location">
+    <label>Photos (up to 6)</label><input type="file" name="photos" accept="image/jpeg,image/png" multiple>
+    <p class="row"><button class="btn">Save</button><button class="ghost" type="button" id="cancelIncident">Cancel</button></p></form></div>`;
+  document.getElementById("cancelIncident").onclick = () => (box.innerHTML = "");
+  document.getElementById("newIncidentForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const form = new FormData(e.target);
+    const btn = e.target.querySelector("button"); btn.disabled = true; btn.textContent = "Saving…";
+    try {
+      const photos = [];
+      for (const file of form.getAll("photos").filter((x) => x.size).slice(0, 6)) {
+        const path = `${state.fleet.id}/${state.user.id}/${crypto.randomUUID()}.${file.type === "image/png" ? "png" : "jpg"}`;
+        const { error } = await db.storage.from("fleet-files").upload(path, file, { contentType: file.type });
+        if (error) throw error;
+        photos.push(path);
+      }
+      const vid = form.get("vehicle_id") || null;
+      const { data: v } = vid ? await db.from("vehicles").select("driver_id").eq("id", vid).maybeSingle() : { data: null };
+      const { error } = await db.from("incidents").insert({
+        fleet_id: state.fleet.id, vehicle_id: vid, reported_by: state.user.id, driver_id: v?.driver_id || null,
+        kind: form.get("kind"), severity: form.get("severity"), title: form.get("title"), description: form.get("description"),
+        location: form.get("location"), happened_at: new Date(form.get("happened_at")).toISOString(), photos,
+      });
+      if (error) throw error;
+      route();
+    } catch (err) { alert(err.message); btn.disabled = false; btn.textContent = "Save"; }
+  };
 }
 
 function tripsTable(trips, vehicles, names) {

@@ -135,6 +135,13 @@ enum Backend {
                           prefer: "return=minimal")
     }
 
+    /// Insert one row given as a dictionary (NSNull for empty values).
+    static func insertFields(_ table: String, _ fields: [String: Any]) async throws {
+        _ = try await raw("rest/v1/" + table, method: "POST",
+                          body: try JSONSerialization.data(withJSONObject: [fields]), token: try await token(),
+                          prefer: "return=minimal")
+    }
+
     static func update(_ pathWithFilter: String, _ fields: [String: Any]) async throws {
         _ = try await raw("rest/v1/" + pathWithFilter, method: "PATCH",
                           body: try JSONSerialization.data(withJSONObject: fields), token: try await token(),

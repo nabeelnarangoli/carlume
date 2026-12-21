@@ -10,6 +10,16 @@ final class FleetStore: ObservableObject {
     @Published var drivers: [String: String] = [:]        // user id -> name
     @Published var todayChecks: [String: [FleetCheck]] = [:]   // vehicle id -> today's check-ins and check-outs
     @Published var people: [FleetPerson] = []                 // drivers and managers of this fleet
+    @Published var incidents: [Incident] = []
+    @Published var documents: [FleetDocument] = []
+
+    var openIncidents: Int { incidents.filter { $0.status != "resolved" }.count }
+    var docsDue: Int { documents.filter { $0.state == .soon || $0.state == .expired }.count }
+
+    func ownerName(_ d: FleetDocument) -> String {
+        if d.owner_type == "vehicle" { return vehicles.first { $0.id == d.vehicle_id }?.name ?? "Vehicle" }
+        return d.driver_id.flatMap { drivers[$0] } ?? "Driver"
+    }
     @Published var error: String?
     @Published var loading = false
 
@@ -56,6 +66,9 @@ final class FleetStore: ObservableObject {
             } else {
                 people = []
             }
+            incidents = try await Backend.select("incidents?select=*&fleet_id=eq.\(f.id)&order=happened_at.desc&limit=200", as: Incident.self)
+            documents = try await Backend.select("documents?select=*&fleet_id=eq.\(f.id)&order=expires_on.asc.nullslast", as: FleetDocument.self)
+            DocReminders.schedule(documents) { [weak self] d in self?.ownerName(d) ?? "" }
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -82,6 +95,12 @@ struct FleetHomeView: View {
                 .badge(store.urgentCount)
             NavigationStack { FleetAlertsView(store: store) }
                 .tabItem { Label("Alerts", systemImage: "bell") }
+            NavigationStack { FleetIncidentsView(store: store) }
+                .tabItem { Label("Incidents", systemImage: "exclamationmark.bubble") }
+                .badge(store.openIncidents)
+            NavigationStack { FleetDocumentsView(store: store) }
+                .tabItem { Label("Documents", systemImage: "folder") }
+                .badge(store.docsDue)
             NavigationStack { ManageFleetView(store: store) }
                 .tabItem { Label("Manage", systemImage: "person.2") }
         }
@@ -396,6 +415,11 @@ struct ManageFleetView: View {
                 Text("Vehicles")
             } footer: {
                 Text("Drivers you add above are linked to their vehicle for you. A driver with their own account can join with the vehicle's code instead. Swipe a vehicle for a new code (the old one stops working) or to remove it.")
+            }
+            Section("Reports") {
+                NavigationLink { AttendanceView(store: store) } label: {
+                    Label("Driver attendance", systemImage: "calendar.badge.clock")
+                }
             }
             if let f = store.fleet {
                 Section("Plan") {

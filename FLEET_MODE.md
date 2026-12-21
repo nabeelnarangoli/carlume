@@ -29,6 +29,17 @@ Read-only from the car on every plan: no clearing codes, no writing to the car.
   - Problems also go to the manager as a warning. If the engine starts with no check-in
     that day, the phone reminds the driver; 10 hours after a check-in it reminds them to
     check out. Checks are kept on the phone too ("My daily checks" in Settings).
+- **Incidents and accidents:** drivers tap Report on the Live screen, choose Issue or
+  Accident, add details, severity, place, injuries, the other party, a police report number
+  and up to 6 photos. The manager sees them in the Incidents tab (app) or page (portal),
+  sets them to Open, Being handled or Resolved and adds a note the driver can read.
+- **Documents:** drivers keep their licence, ID, passport, visa and permits, and their
+  vehicle's registration, insurance and inspection, each with a number, dates, a photo or PDF
+  copy and a reminder (1 week to 3 months before expiry). The + button adds as many as
+  needed. Managers have the same for every driver and vehicle, with a "Need renewing" list.
+  Phones get a reminder at 9 am when the window opens and on the expiry day.
+- **Attendance:** built from check-ins and check-outs: days worked, total and average time,
+  usual start time, missing check-ins or check-outs, day by day, with a spreadsheet download.
 - **Manager in the app:** every vehicle with its status, today's check, warnings and trips;
   add and remove vehicles, make new driver codes, read each check. A manager can switch
   the phone to driver view to use it in a car.

@@ -28,6 +28,7 @@ struct DashboardView: View {
                     header
                     if account.mode == .driver && account.myVehicle != nil {
                         ShiftCard()
+                        DriverRecordsRow()
                     }
                     if !vehicles.profile.created {
                         Button { showSettings = true } label: {

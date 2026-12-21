@@ -375,3 +375,113 @@ grant execute on function public.create_fleet(text, text), public.join_vehicle(t
   public.new_vehicle_code(uuid), public.is_admin(), public.admin_overview(), public.is_fleet_manager(uuid),
   public.manages_vehicle(uuid), public.drives_vehicle(uuid), public.new_join_code() to authenticated;
 alter default privileges in schema public revoke execute on functions from public, anon;
+
+-- Incidents, accidents and documents ---------------------------------------------------------
+create or replace function public.is_fleet_member(f uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from fleet_members where fleet_id = f and user_id = auth.uid())
+$$;
+revoke execute on function public.is_fleet_member(uuid) from public, anon;
+grant execute on function public.is_fleet_member(uuid) to authenticated;
+
+-- An issue or accident a driver (or manager) reports. Photos are paths in the fleet-files bucket.
+create table if not exists public.incidents (
+  id uuid primary key default gen_random_uuid(),
+  fleet_id uuid not null references public.fleets on delete cascade,
+  vehicle_id uuid references public.vehicles on delete set null,
+  reported_by uuid references auth.users on delete set null,
+  driver_id uuid references auth.users on delete set null,
+  kind text not null check (kind in ('issue', 'accident')),
+  title text not null,
+  description text not null default '',
+  severity text not null default 'medium' check (severity in ('low', 'medium', 'high')),
+  happened_at timestamptz not null default now(),
+  location text not null default '',
+  injuries boolean not null default false,
+  other_party text not null default '',
+  police_report text not null default '',
+  odometer_km numeric,
+  photos text[] not null default '{}',
+  status text not null default 'open' check (status in ('open', 'in_progress', 'resolved')),
+  manager_note text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists incidents_fleet_idx on public.incidents (fleet_id, happened_at desc);
+alter table public.incidents enable row level security;
+
+create policy "members report incidents" on public.incidents for insert with check (
+  reported_by = auth.uid() and public.is_fleet_member(fleet_id)
+  and (public.is_fleet_manager(fleet_id) or vehicle_id is null or public.drives_vehicle(vehicle_id)));
+create policy "reporter reads own incidents" on public.incidents for select using (reported_by = auth.uid() or driver_id = auth.uid());
+create policy "reporter adds to own open incident" on public.incidents for update
+  using (reported_by = auth.uid() and status = 'open') with check (reported_by = auth.uid());
+create policy "managers handle incidents" on public.incidents for all
+  using (public.is_fleet_manager(fleet_id)) with check (public.is_fleet_manager(fleet_id));
+create policy "admins read incidents" on public.incidents for select using (public.is_admin());
+
+-- A driver can't change the status or the manager's note.
+create or replace function public.protect_incident() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  new.updated_at := now();
+  if not public.is_fleet_manager(old.fleet_id) and not public.is_admin() then
+    new.status := old.status;
+    new.manager_note := old.manager_note;
+    new.fleet_id := old.fleet_id;
+  end if;
+  return new;
+end $$;
+drop trigger if exists incidents_protect on public.incidents;
+create trigger incidents_protect before update on public.incidents
+  for each row execute function public.protect_incident();
+revoke execute on function public.protect_incident() from public, anon, authenticated;
+
+-- Licences, IDs, registration, insurance and other papers, for a driver or a vehicle.
+create table if not exists public.documents (
+  id uuid primary key default gen_random_uuid(),
+  fleet_id uuid references public.fleets on delete cascade,
+  owner_type text not null check (owner_type in ('driver', 'vehicle')),
+  driver_id uuid references auth.users on delete cascade,
+  vehicle_id uuid references public.vehicles on delete cascade,
+  kind text not null,
+  title text not null default '',
+  number text not null default '',
+  issued_on date,
+  expires_on date,
+  remind_days int not null default 30,
+  note text not null default '',
+  file_path text,
+  created_by uuid references auth.users on delete set null,
+  created_at timestamptz not null default now(),
+  check ((owner_type = 'driver' and driver_id is not null) or (owner_type = 'vehicle' and vehicle_id is not null))
+);
+create index if not exists documents_fleet_idx on public.documents (fleet_id, expires_on);
+alter table public.documents enable row level security;
+
+create policy "drivers keep own documents" on public.documents for all
+  using (owner_type = 'driver' and driver_id = auth.uid())
+  with check (owner_type = 'driver' and driver_id = auth.uid() and (fleet_id is null or public.is_fleet_member(fleet_id)));
+create policy "drivers keep their vehicle's documents" on public.documents for all
+  using (owner_type = 'vehicle' and public.drives_vehicle(vehicle_id))
+  with check (owner_type = 'vehicle' and public.drives_vehicle(vehicle_id));
+create policy "managers keep fleet documents" on public.documents for all
+  using (public.is_fleet_manager(fleet_id)) with check (public.is_fleet_manager(fleet_id));
+create policy "admins read documents" on public.documents for select using (public.is_admin());
+
+-- Files (incident photos, document scans) live in a private bucket, one folder per fleet:
+--   fleet-files/<fleet_id>/<uploader id>/<file>
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('fleet-files', 'fleet-files', false, 10485760,
+        array['image/jpeg', 'image/png', 'image/heic', 'application/pdf'])
+on conflict (id) do nothing;
+
+create policy "fleet members upload files" on storage.objects for insert to authenticated with check (
+  bucket_id = 'fleet-files' and (storage.foldername(name))[2] = auth.uid()::text
+  and public.is_fleet_member(((storage.foldername(name))[1])::uuid));
+create policy "uploader or manager reads files" on storage.objects for select to authenticated using (
+  bucket_id = 'fleet-files' and ((storage.foldername(name))[2] = auth.uid()::text
+  or public.is_fleet_manager(((storage.foldername(name))[1])::uuid) or public.is_admin()));
+create policy "uploader or manager deletes files" on storage.objects for delete to authenticated using (
+  bucket_id = 'fleet-files' and ((storage.foldername(name))[2] = auth.uid()::text
+  or public.is_fleet_manager(((storage.foldername(name))[1])::uuid)));
