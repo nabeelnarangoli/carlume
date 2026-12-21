@@ -78,8 +78,7 @@ struct DriverRecordsView: View {
     @ObservedObject private var store = DriverDocsStore.shared
     @ObservedObject private var account = Account.shared
     @State private var tab = 0
-    @State private var adding: (owner: String, kinds: [DocKind])?
-    @State private var addingShown = false
+    @State private var adding: NewDoc?
     @State private var reporting = false
 
     var body: some View {
@@ -118,13 +117,10 @@ struct DriverRecordsView: View {
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         .refreshable { await store.load() }
         .task { await store.load() }
-        .sheet(isPresented: $addingShown) {
-            if let adding, let fleet = account.myVehicle?.fleet_id {
-                DocumentFormView(fleetID: fleet, ownerType: adding.owner,
-                                 driverID: adding.owner == "driver" ? Backend.session?.userID : nil,
-                                 vehicleID: adding.owner == "vehicle" ? account.myVehicle?.id : nil,
-                                 kinds: adding.kinds, existing: nil) { Task { await store.load() } }
-            }
+        // Everything the form needs is fixed when + is tapped, so the sheet never opens empty.
+        .sheet(item: $adding) { n in
+            DocumentFormView(fleetID: n.fleetID, ownerType: n.owner, driverID: n.driverID,
+                             vehicleID: n.vehicleID, kinds: n.kinds, existing: nil) { Task { await store.load() } }
         }
         .sheet(isPresented: $reporting, onDismiss: { Task { await store.load() } }) { ReportIncidentView(manager: nil) }
     }
@@ -141,9 +137,15 @@ struct DriverRecordsView: View {
             HStack {
                 Label(title, systemImage: owner == "driver" ? "person.fill" : "car.fill")
                 Spacer()
-                Button { adding = (owner, kinds); addingShown = true } label: {
+                Button {
+                    guard let v = account.myVehicle else { return }
+                    adding = NewDoc(fleetID: v.fleet_id, owner: owner,
+                                    driverID: owner == "driver" ? Backend.session?.userID : nil,
+                                    vehicleID: owner == "vehicle" ? v.id : nil, kinds: kinds)
+                } label: {
                     Image(systemName: "plus.circle.fill").font(.title3)
                 }
+                .buttonStyle(.borderless)
                 .accessibilityLabel("Add a document")
                 .disabled(account.myVehicle == nil)
             }
@@ -441,6 +443,16 @@ struct DocumentRow: View {
     }
 }
 
+/// What a new document is for, worked out when + is tapped.
+struct NewDoc: Identifiable {
+    let id = UUID()
+    let fleetID: String
+    let owner: String
+    let driverID: String?
+    let vehicleID: String?
+    let kinds: [DocKind]
+}
+
 struct DocumentFormView: View {
     let fleetID: String
     let ownerType: String
@@ -706,9 +718,9 @@ struct FleetIncidentsView: View {
 struct FleetDocumentsView: View {
     @ObservedObject var store: FleetStore
     @State private var tab = 0
-    @State private var adding: AddTarget?
 
     struct AddTarget: Identifiable { let id: String; let owner: String; let name: String }
+    @State private var adding2: NewDoc?
 
     private var due: [FleetDocument] { store.documents.filter { $0.state == .soon || $0.state == .expired } }
 
@@ -743,12 +755,10 @@ struct FleetDocumentsView: View {
         }
         .navigationTitle("Documents")
         .refreshable { if let f = store.fleet { await store.load(f) } }
-        .sheet(item: $adding) { t in
-            if let f = store.fleet {
-                DocumentFormView(fleetID: f.id, ownerType: t.owner, driverID: t.owner == "driver" ? t.id : nil,
-                                 vehicleID: t.owner == "vehicle" ? t.id : nil,
-                                 kinds: t.owner == "driver" ? DocKind.forDriver() : DocKind.forVehicle(),
-                                 existing: nil) { Task { await store.load(f) } }
+        .sheet(item: $adding2) { n in
+            DocumentFormView(fleetID: n.fleetID, ownerType: n.owner, driverID: n.driverID,
+                             vehicleID: n.vehicleID, kinds: n.kinds, existing: nil) {
+                Task { if let f = store.fleet { await store.load(f) } }
             }
         }
     }
@@ -761,7 +771,14 @@ struct FleetDocumentsView: View {
             HStack {
                 Label(title, systemImage: icon)
                 Spacer()
-                Button { adding = target } label: { Image(systemName: "plus.circle.fill").font(.title3) }
+                Button {
+                    guard let f = store.fleet else { return }
+                    adding2 = NewDoc(fleetID: f.id, owner: target.owner,
+                                     driverID: target.owner == "driver" ? target.id : nil,
+                                     vehicleID: target.owner == "vehicle" ? target.id : nil,
+                                     kinds: target.owner == "driver" ? DocKind.forDriver() : DocKind.forVehicle())
+                } label: { Image(systemName: "plus.circle.fill").font(.title3) }
+                .buttonStyle(.borderless)
                     .accessibilityLabel("Add a document for \(title)")
             }
         }
