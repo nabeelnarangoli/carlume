@@ -1,0 +1,626 @@
+// Carlume Fleet web app: managers see and manage their fleet; the admin (the app's owner)
+// sees everything and edits plans. Plain JavaScript, no build step: host the folder anywhere.
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const cfg = window.CARLUME_CONFIG || {};
+const app = document.getElementById("app");
+const nav = document.getElementById("nav");
+
+if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+  app.innerHTML = `<div class="panel"><h1>Almost there</h1><p class="muted">Add your Supabase address and public key to <b>config.js</b>, then reload.</p></div>`;
+  throw new Error("config.js is empty");
+}
+const db = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
+
+// ---------------------------------------------------------------- helpers
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ago = (d) => {
+  if (!d) return "never";
+  const m = Math.round((Date.now() - new Date(d)) / 60000);
+  if (m < 1) return "just now"; if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60); if (h < 48) return `${h} h ago`;
+  return new Date(d).toLocaleDateString();
+};
+const when = (d) => (d ? new Date(d).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "–");
+const km = (v) => (v == null ? "–" : `${Math.round(v).toLocaleString()} km`);
+const money = (v, cur) => (v == null ? "–" : new Intl.NumberFormat(undefined, { style: "currency", currency: cur || "USD", maximumFractionDigits: 0 }).format(v));
+const statusDot = (s) => `<span class="dot ${esc(s || "none")}"></span>`;
+const msg = (text, ok) => `<div class="msg ${ok ? "ok-msg" : ""}">${esc(text)}</div>`;
+async function call(fn, body) {
+  const { data, error } = await db.functions.invoke(fn, { body });
+  if (error) throw new Error((await error.context?.json?.().catch(() => null))?.error || error.message);
+  if (data?.error) throw new Error(data.error);
+  return data;
+}
+
+// ---------------------------------------------------------------- state
+const state = { user: null, profile: null, admin: false, fleets: [], fleet: null, plans: [] };
+
+async function loadMe() {
+  const { data: { user } } = await db.auth.getUser();
+  state.user = user;
+  if (!user) { state.profile = null; state.admin = false; state.fleets = []; state.fleet = null; return; }
+  const [{ data: profile }, { data: isAdmin }, { data: fleets }] = await Promise.all([
+    db.from("profiles").select("*").eq("id", user.id).maybeSingle(),
+    db.rpc("is_admin"),
+    db.from("fleets").select("*").order("created_at"),
+  ]);
+  state.profile = profile;
+  state.admin = !!isAdmin;
+  // Admins can read every fleet; "my fleets" are the ones I'm a manager of.
+  const { data: mine } = await db.from("fleet_members").select("fleet_id").eq("user_id", user.id).eq("role", "manager");
+  const ids = new Set((mine || []).map((m) => m.fleet_id));
+  state.fleets = (fleets || []).filter((f) => ids.has(f.id));
+  const saved = localStorage.getItem("fleet");
+  state.fleet = state.fleets.find((f) => f.id === saved) || state.fleets[0] || null;
+}
+
+async function loadPlans() {
+  const { data } = await db.from("plans").select("*").eq("active", true).order("sort");
+  state.plans = data || [];
+}
+
+function drawNav() {
+  const r = location.hash || "#/";
+  const link = (h, t) => `<a href="${h}" class="${r.startsWith(h) ? "on" : ""}">${t}</a>`;
+  if (!state.user) {
+    nav.innerHTML = link("#/pricing", "Pricing") + link("#/login", "Sign in");
+    return;
+  }
+  nav.innerHTML =
+    (state.fleet ? link("#/dashboard", "Vehicles") + link("#/checks", "Daily checks") + link("#/alerts", "Alerts") + link("#/trips", "Trips") +
+      link("#/drivers", "Drivers") + link("#/billing", "Plan") : link("#/start", "Start a fleet")) +
+    (state.admin ? link("#/admin", "Admin") : "") +
+    `<button id="signout">Sign out</button>`;
+  document.getElementById("signout").onclick = async () => { await db.auth.signOut(); location.hash = "#/"; };
+}
+
+// ---------------------------------------------------------------- pages
+const pages = {
+  async "/"() {
+    if (state.user) return (location.hash = state.fleet ? "#/dashboard" : (state.admin ? "#/admin" : "#/start"));
+    await loadPlans();
+    app.innerHTML = `
+      <section class="hero">
+        <h1>Every vehicle's health, live</h1>
+        <p class="muted">Drivers plug a small OBD reader into the car and use the Carlume iPhone app.
+        You see warnings, fault codes in plain words, battery, fuel, service and trips for the whole fleet.</p>
+        <p class="row" style="justify-content:center"><a class="btn" href="#/login?new=1">Start free</a>
+        <a href="#/pricing">See plans</a></p>
+      </section>
+      ${plansHtml(null)}`;
+    bindPlanButtons();
+  },
+
+  async "/pricing"() {
+    await loadPlans();
+    app.innerHTML = `<h1>Plans</h1><p class="muted">Start free with 2 vehicles. Upgrade any time; cancel any time.</p>${plansHtml(state.fleet)}`;
+    bindPlanButtons();
+  },
+
+  async "/login"(q) {
+    let creating = q.get("new") === "1";
+    const draw = (note) => {
+      app.innerHTML = `
+        <div class="auth panel">
+          <h1>${creating ? "Create a manager account" : "Sign in"}</h1>
+          <p class="muted small">${creating ? "For fleet managers. Drivers sign up in the iPhone app." : "Managers and admin."}</p>
+          ${note || ""}
+          <form id="f">
+            ${creating ? `<label>Your name</label><input name="name" required>
+            <label>Company or fleet name</label><input name="fleet" required>` : ""}
+            <label>Email</label><input name="email" type="email" required autocomplete="email">
+            <label>Password</label><input name="password" type="password" minlength="6" required
+              autocomplete="${creating ? "new-password" : "current-password"}">
+            <button class="btn" type="submit">${creating ? "Create account" : "Sign in"}</button>
+          </form>
+          <p class="small"><a href="#" id="toggle">${creating ? "I already have an account" : "Create a manager account"}</a>
+          ${creating ? "" : ` · <a href="#" id="forgot">Forgot password</a>`}</p>
+        </div>`;
+      document.getElementById("toggle").onclick = (e) => { e.preventDefault(); creating = !creating; draw(); };
+      const forgot = document.getElementById("forgot");
+      if (forgot) forgot.onclick = async (e) => {
+        e.preventDefault();
+        const email = app.querySelector("input[name=email]").value;
+        if (!email) return draw(msg("Type your email first."));
+        await db.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+        draw(msg("If that email has an account, a link to set a new password is on its way.", true));
+      };
+      document.getElementById("f").onsubmit = async (e) => {
+        e.preventDefault();
+        const f = Object.fromEntries(new FormData(e.target));
+        try {
+          if (creating) {
+            const { data, error } = await db.auth.signUp({ email: f.email, password: f.password,
+              options: { data: { full_name: f.name, role: "manager" } } });
+            if (error) throw error;
+            if (!data.session) return draw(msg("Check your email and tap the link to confirm, then sign in.", true));
+            await db.rpc("create_fleet", { fleet_name: f.fleet, fleet_country: "XX" });
+          } else {
+            const { error } = await db.auth.signInWithPassword({ email: f.email, password: f.password });
+            if (error) throw error;
+          }
+          await loadMe();
+          location.hash = state.fleet ? "#/dashboard" : (state.admin ? "#/admin" : "#/start");
+        } catch (err) { draw(msg(err.message)); }
+      };
+    };
+    draw();
+  },
+
+  async "/start"() {
+    if (!state.user) return (location.hash = "#/login");
+    app.innerHTML = `<div class="auth panel"><h1>Start a fleet</h1>
+      <p class="muted">Name your fleet. You can add vehicles straight after.</p>
+      <form id="f"><label>Company or fleet name</label><input name="name" required>
+      <button class="btn">Create fleet</button></form></div>`;
+    document.getElementById("f").onsubmit = async (e) => {
+      e.preventDefault();
+      const name = new FormData(e.target).get("name");
+      const { error } = await db.rpc("create_fleet", { fleet_name: name, fleet_country: "XX" });
+      if (error) return alert(error.message);
+      await db.from("profiles").update({ role: "manager" }).eq("id", state.user.id);
+      await loadMe();
+      location.hash = "#/dashboard";
+    };
+  },
+
+  async "/dashboard"() {
+    if (!(await needFleet())) return;
+    const { data: vehicles } = await db.from("vehicles").select("*").eq("fleet_id", state.fleet.id).order("name");
+    const ids = (vehicles || []).map((v) => v.id);
+    const { data: statuses } = ids.length ? await db.from("vehicle_status").select("*").in("vehicle_id", ids) : { data: [] };
+    const st = Object.fromEntries((statuses || []).map((s) => [s.vehicle_id, s]));
+    const names = await driverNames();
+    const today = await todayChecks(ids);
+    const urgent = (statuses || []).filter((s) => s.status === "urgent").length;
+    const warn = (statuses || []).filter((s) => s.status === "warning").length;
+    const driving = (statuses || []).filter((s) => s.engine_running && Date.now() - new Date(s.updated_at) < 15 * 60000).length;
+    app.innerHTML = `
+      ${fleetHeader("Vehicles")}
+      <div class="grid">
+        <div class="panel stat"><b>${vehicles.length}</b><span>Vehicles (plan allows ${state.fleet.vehicle_limit})</span></div>
+        <div class="panel stat"><b style="color:var(--red)">${urgent}</b><span>Urgent</span></div>
+        <div class="panel stat"><b style="color:var(--orange)">${warn}</b><span>Warnings</span></div>
+        <div class="panel stat"><b style="color:var(--green)">${driving}</b><span>Driving now</span></div>
+      </div>
+      <h2 class="spread">Vehicles <button class="btn" id="add">Add a vehicle</button></h2>
+      <div class="panel">
+        ${vehicles.length ? `<table><tr><th>Vehicle</th><th>Driver</th><th>Battery</th><th>Fuel</th><th>Odometer</th><th>Codes</th><th>Today's check</th><th>Updated</th></tr>
+        ${vehicles.map((v) => { const s = st[v.id] || {}; return `
+          <tr class="click" data-id="${v.id}">
+            <td>${statusDot(s.status)}<b>${esc(v.name)}</b> <span class="muted small">${esc(v.plate)}</span></td>
+            <td>${esc(names[v.driver_id] || (v.driver_id ? "Driver" : "–"))}</td>
+            <td>${s.battery_v ? s.battery_v.toFixed(1) + " V" : "–"}</td>
+            <td>${s.fuel_pct != null ? Math.round(s.fuel_pct) + "%" : "–"}</td>
+            <td>${km(s.odometer_km)}</td>
+            <td>${(s.codes || []).map((c) => esc(c.code)).join(", ") || "–"}</td>
+            <td>${checkBadge(today[v.id], v.driver_id)}</td>
+            <td class="muted small">${ago(s.updated_at)}</td></tr>`; }).join("")}</table>`
+        : `<p class="muted">No vehicles yet. Add one, then give its code to the driver: they sign in to the Carlume iPhone app as a driver and enter it.</p>`}
+      </div>`;
+    app.querySelectorAll("tr.click").forEach((tr) => (tr.onclick = () => (location.hash = "#/vehicle/" + tr.dataset.id)));
+    document.getElementById("add").onclick = addVehicle;
+  },
+
+  async "/vehicle"(q, id) {
+    if (!(await needFleet())) return;
+    const { data: v } = await db.from("vehicles").select("*").eq("id", id).single();
+    const [{ data: s }, { data: alerts }, { data: trips }, { data: checks }] = await Promise.all([
+      db.from("vehicle_status").select("*").eq("vehicle_id", id).maybeSingle(),
+      db.from("alerts").select("*").eq("vehicle_id", id).order("created_at", { ascending: false }).limit(50),
+      db.from("trips").select("*").eq("vehicle_id", id).order("started_at", { ascending: false }).limit(50),
+      db.from("vehicle_checks").select("*").eq("vehicle_id", id).order("created_at", { ascending: false }).limit(30),
+    ]);
+    const names = await driverNames();
+    app.innerHTML = `
+      <p><a href="#/dashboard">← Vehicles</a></p>
+      <div class="spread"><h1>${statusDot(s?.status)}${esc(v.name)} <span class="muted small">${esc(v.plate)}</span></h1>
+        <div class="row"><button class="ghost" id="code">New driver code</button><button class="danger" id="remove">Remove</button></div></div>
+      <p class="muted">${esc([v.year, v.make, v.model].filter(Boolean).join(" "))} · Driver: ${esc(names[v.driver_id] || "none yet")}
+        · Code <span class="code">${esc(v.join_code)}</span></p>
+      <div class="grid">
+        ${stat(s?.battery_v ? s.battery_v.toFixed(1) + " V" : "–", "Battery" + (s?.battery_grade ? " · " + esc(s.battery_grade) : ""))}
+        ${stat(s?.fuel_pct != null ? Math.round(s.fuel_pct) + "%" : "–", "Fuel")}
+        ${stat(km(s?.odometer_km), "Odometer")}
+        ${stat(s?.coolant_c != null ? Math.round(s.coolant_c) + " °C" : "–", "Coolant")}
+        ${stat(esc(s?.next_service || "–"), "Next service")}
+        ${stat(ago(s?.updated_at), "Last update")}
+      </div>
+      <h2>Fault codes</h2>
+      <div class="panel">${(s?.codes || []).length ? `<table><tr><th>Code</th><th>Meaning</th><th>What to do</th></tr>
+        ${s.codes.map((c) => `<tr><td><b>${esc(c.code)}</b> <span class="pill">${esc(c.kind)}</span></td><td>${esc(c.text)}</td><td>${esc(c.verdict)}</td></tr>`).join("")}</table>`
+        : `<p class="muted">No fault codes${s?.mil_on ? "" : ", check engine light off"}.</p>`}</div>
+      <h2>Daily checks</h2>
+      ${checksTable(checks || [], { [v.id]: v.name }, names)}
+      <h2>Warnings</h2>
+      <div class="panel">${(alerts || []).length ? `<table>${alerts.map((a) => `<tr><td>${statusDot(a.level)}${esc(a.message)}<div class="muted small">${esc(a.advice)}</div></td><td class="muted small">${when(a.created_at)}</td></tr>`).join("")}</table>` : `<p class="muted">No warnings.</p>`}</div>
+      <h2>Trips</h2>
+      ${tripsTable(trips || [], { [v.id]: v.name }, names)}`;
+    bindCheckRows();
+    document.getElementById("code").onclick = async () => {
+      if (!confirm("Make a new code? The old code stops working; drivers already joined stay joined.")) return;
+      const { error } = await db.rpc("new_vehicle_code", { v: id });
+      if (error) alert(error.message); route();
+    };
+    document.getElementById("remove").onclick = async () => {
+      if (!confirm(`Remove ${v.name} and all its history? This can't be undone.`)) return;
+      const { error } = await db.from("vehicles").delete().eq("id", id);
+      if (error) return alert(error.message);
+      location.hash = "#/dashboard";
+    };
+  },
+
+  async "/checks"(q) {
+    if (!(await needFleet())) return;
+    const vehicles = await fleetVehicles();
+    const ids = Object.keys(vehicles);
+    const day = q.get("day") || new Date().toISOString().slice(0, 10);
+    const from = new Date(day + "T00:00:00"), to = new Date(from.getTime() + 86400000);
+    const { data } = ids.length ? await db.from("vehicle_checks").select("*").in("vehicle_id", ids)
+      .gte("created_at", from.toISOString()).lt("created_at", to.toISOString()).order("created_at", { ascending: false }) : { data: [] };
+    const names = await driverNames();
+    const { data: vs } = await db.from("vehicles").select("id, name, driver_id").eq("fleet_id", state.fleet.id).order("name");
+    const byVehicle = {}; (data || []).forEach((c) => (byVehicle[c.vehicle_id] ||= []).push(c));
+    const checkedIn = (vs || []).filter((v) => byVehicle[v.id]?.some((c) => c.kind === "check_in")).length;
+    const out = (vs || []).filter((v) => byVehicle[v.id]?.some((c) => c.kind === "check_out")).length;
+    const problems = (data || []).reduce((n, c) => n + c.issue_count, 0);
+    const missing = (vs || []).filter((v) => v.driver_id && !byVehicle[v.id]);
+    app.innerHTML = `${fleetHeader("Daily checks")}
+      <div class="row" style="margin-bottom:14px"><label class="small muted">Day</label>
+        <input type="date" id="day" value="${esc(day)}" style="width:auto">
+        <a class="ghost btn" href="#/checklist">Edit the checklist</a></div>
+      <div class="grid">
+        ${stat(checkedIn, "Checked in")}${stat(out, "Checked out")}
+        ${stat(`<span style="color:${problems ? "var(--orange)" : "inherit"}">${problems}</span>`, "Problems reported")}
+        ${stat(`<span style="color:${missing.length ? "var(--orange)" : "inherit"}">${missing.length}</span>`, "Vehicles with a driver and no check")}
+      </div>
+      ${missing.length ? `<div class="panel small">No check yet: ${missing.map((v) => `<b>${esc(v.name)}</b> (${esc(names[v.driver_id] || "driver")})`).join(", ")}</div>` : ""}
+      <h2>Checks</h2>${checksTable(data || [], vehicles, names)}`;
+    document.getElementById("day").onchange = (e) => (location.hash = "#/checks?day=" + e.target.value);
+    bindCheckRows();
+  },
+
+  async "/check"(q, id) {
+    if (!(await needFleet())) return;
+    const { data: c, error } = await db.from("vehicle_checks").select("*").eq("id", id).single();
+    if (error) throw error;
+    const vehicles = await fleetVehicles();
+    const names = await driverNames();
+    const isIn = c.kind === "check_in";
+    app.innerHTML = `<p><a href="#/checks">← Daily checks</a></p>
+      <div class="check-hero ${isIn ? "in" : "out"}"><div class="check-icon">${isIn ? "☀️" : "🌙"}</div>
+        <div><h1>${isIn ? "Check-in" : "Check-out"} · ${esc(vehicles[c.vehicle_id] || "")}</h1>
+        <p>${when(c.created_at)} · ${esc(names[c.driver_id] || "Driver")}${c.shift_minutes != null ? ` · shift ${Math.floor(c.shift_minutes / 60)} h ${c.shift_minutes % 60} min` : ""}</p></div></div>
+      <div class="grid">${stat(km(c.odometer_km), "Odometer")}${stat(c.fuel_pct != null ? Math.round(c.fuel_pct) + "%" : "–", "Fuel")}
+        ${stat(c.battery_v ? Number(c.battery_v).toFixed(1) + " V" : "–", "Battery")}${stat(c.codes?.length ? esc(c.codes.join(", ")) : "None", "Fault codes")}</div>
+      <div class="panel"><ul class="checklist">${(c.items || []).map((a) => `
+        <li class="r-${esc(a.result)}"><span class="res">${a.result === "ok" ? "✓" : a.result === "issue" ? "!" : "–"}</span>
+          <div><b>${esc(a.label)}</b>${a.note ? `<div class="note">${esc(a.note)}</div>` : ""}</div>
+          <span class="pill">${a.result === "ok" ? "OK" : a.result === "issue" ? "Problem" : "N/A"}</span></li>`).join("")}</ul>
+        ${c.notes ? `<p><b>Driver's note:</b> ${esc(c.notes)}</p>` : ""}</div>`;
+  },
+
+  async "/checklist"() {
+    if (!(await needFleet())) return;
+    const { data } = await db.from("fleets").select("checklist").eq("id", state.fleet.id).single();
+    let items = (data?.checklist?.length ? data.checklist : DEFAULT_CHECKLIST).map((i) => ({ ...i }));
+    const draw = (note) => {
+      app.innerHTML = `${fleetHeader("Checklist")}
+        <p class="muted">What drivers check at check-in (start of day) and check-out (end of day). Changes reach drivers' phones the next time the app opens.</p>
+        ${note || ""}
+        <div class="panel"><table><tr><th>Item</th><th>What to look for</th><th>Section</th><th>When</th><th></th></tr>
+        ${items.map((i, n) => `<tr data-n="${n}">
+          <td><input name="label" value="${esc(i.label)}"></td><td><input name="hint" value="${esc(i.hint)}"></td>
+          <td><select name="group">${GROUPS.map((g) => `<option ${g === i.group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></td>
+          <td><select name="phase">${[["in", "Check-in"], ["out", "Check-out"], ["both", "Both"]].map(([v, t]) => `<option value="${v}" ${v === i.phase ? "selected" : ""}>${t}</option>`).join("")}</select></td>
+          <td class="row"><button class="ghost" data-up="${n}" title="Move up">↑</button><button class="danger" data-del="${n}">Remove</button></td></tr>`).join("")}
+        </table>
+        <p class="row"><button class="ghost" id="addItem">Add an item</button><button class="btn" id="saveList">Save checklist</button>
+          <button class="ghost" id="resetList">Use the standard list</button></p></div>`;
+      const read = () => app.querySelectorAll("tr[data-n]").forEach((tr) => {
+        const i = items[tr.dataset.n];
+        ["label", "hint", "group", "phase"].forEach((k) => (i[k] = tr.querySelector(`[name=${k}]`).value.trim()));
+      });
+      app.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => { read(); items.splice(b.dataset.del, 1); draw(); }));
+      app.querySelectorAll("[data-up]").forEach((b) => (b.onclick = () => {
+        read(); const n = +b.dataset.up; if (n > 0) [items[n - 1], items[n]] = [items[n], items[n - 1]]; draw();
+      }));
+      document.getElementById("addItem").onclick = () => {
+        read(); items.push({ id: "item_" + Date.now().toString(36), label: "New item", hint: "", icon: "checkmark.circle", group: GROUPS[0], phase: "in" }); draw();
+      };
+      document.getElementById("resetList").onclick = () => { items = DEFAULT_CHECKLIST.map((i) => ({ ...i })); draw(msg("Standard list loaded. Save to use it.", true)); };
+      document.getElementById("saveList").onclick = async () => {
+        read();
+        items = items.filter((i) => i.label);
+        const { error } = await db.from("fleets").update({ checklist: items }).eq("id", state.fleet.id);
+        draw(error ? msg(error.message) : msg("Saved. Drivers get the new list next time they open Carlume.", true));
+      };
+    };
+    draw();
+  },
+
+  async "/alerts"() {
+    if (!(await needFleet())) return;
+    const vehicles = await fleetVehicles();
+    const ids = Object.keys(vehicles);
+    const { data } = ids.length ? await db.from("alerts").select("*").in("vehicle_id", ids).order("created_at", { ascending: false }).limit(200) : { data: [] };
+    app.innerHTML = `${fleetHeader("Alerts")}<div class="panel">${(data || []).length ? `<table><tr><th>Vehicle</th><th>Warning</th><th>When</th></tr>
+      ${data.map((a) => `<tr class="click" data-id="${a.vehicle_id}"><td>${statusDot(a.level)}${esc(vehicles[a.vehicle_id])}</td><td>${esc(a.message)}<div class="muted small">${esc(a.advice)}</div></td><td class="muted small">${when(a.created_at)}</td></tr>`).join("")}</table>`
+      : `<p class="muted">No warnings from your vehicles.</p>`}</div>`;
+    app.querySelectorAll("tr.click").forEach((tr) => (tr.onclick = () => (location.hash = "#/vehicle/" + tr.dataset.id)));
+  },
+
+  async "/trips"() {
+    if (!(await needFleet())) return;
+    const vehicles = await fleetVehicles();
+    const ids = Object.keys(vehicles);
+    const { data } = ids.length ? await db.from("trips").select("*").in("vehicle_id", ids).order("started_at", { ascending: false }).limit(500) : { data: [] };
+    const names = await driverNames();
+    app.innerHTML = `${fleetHeader("Trips")}<p class="row"><button class="ghost" id="csv">Download as spreadsheet (CSV)</button></p>${tripsTable(data || [], vehicles, names)}`;
+    document.getElementById("csv").onclick = () => {
+      const rows = [["start", "end", "vehicle", "driver", "km", "minutes", "score", "idle_pct", "hard_accel", "hard_brake", "litres", "cost", "currency"]]
+        .concat((data || []).map((t) => [t.started_at, t.ended_at, vehicles[t.vehicle_id], names[t.driver_id] || "", t.km?.toFixed(1), Math.round(t.minutes),
+          t.score, Math.round(t.idle_pct), t.harsh_accel, t.harsh_brake, t.litres?.toFixed(2) ?? "", t.cost?.toFixed(2) ?? "", t.currency ?? ""]));
+      const csv = rows.map((r) => r.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+      a.download = `carlume-trips-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+    };
+  },
+
+  async "/drivers"() {
+    if (!(await needFleet())) return;
+    const { data: members } = await db.from("fleet_members").select("user_id, role, created_at").eq("fleet_id", state.fleet.id);
+    const uids = (members || []).map((m) => m.user_id);
+    const { data: people } = uids.length ? await db.from("profiles").select("id, full_name, email").in("id", uids) : { data: [] };
+    const byId = Object.fromEntries((people || []).map((p) => [p.id, p]));
+    const { data: vehicles } = await db.from("vehicles").select("id, name, driver_id").eq("fleet_id", state.fleet.id);
+    const drives = Object.fromEntries((vehicles || []).filter((v) => v.driver_id).map((v) => [v.driver_id, v.name]));
+    app.innerHTML = `${fleetHeader("Drivers")}
+      <p class="muted">Drivers join by signing in to the Carlume iPhone app as a driver and entering a vehicle's code (on the vehicle's page).</p>
+      <div class="panel"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Drives</th><th></th></tr>
+      ${(members || []).map((m) => `<tr><td>${esc(byId[m.user_id]?.full_name || "–")}</td><td>${esc(byId[m.user_id]?.email || "")}</td>
+        <td><span class="pill">${esc(m.role)}</span></td><td>${esc(drives[m.user_id] || "–")}</td>
+        <td>${m.user_id !== state.user.id ? `<button class="danger" data-uid="${m.user_id}">Remove</button>` : ""}</td></tr>`).join("")}</table></div>`;
+    app.querySelectorAll("button[data-uid]").forEach((b) => (b.onclick = async () => {
+      if (!confirm("Remove this person from the fleet? Their phone stops reporting for your vehicles.")) return;
+      await db.from("vehicles").update({ driver_id: null }).eq("fleet_id", state.fleet.id).eq("driver_id", b.dataset.uid);
+      const { error } = await db.from("fleet_members").delete().eq("fleet_id", state.fleet.id).eq("user_id", b.dataset.uid);
+      if (error) alert(error.message); route();
+    }));
+  },
+
+  async "/billing"(q) {
+    if (!(await needFleet())) return;
+    await loadMe(); await loadPlans();
+    const f = state.fleet;
+    app.innerHTML = `${fleetHeader("Plan")}
+      ${q.get("done") ? msg("Thanks! Your plan updates here as soon as the payment goes through.", true) : ""}
+      <div class="panel"><p>Current plan: <b>${esc(planName(f.plan))}</b> · up to ${f.vehicle_limit} vehicles
+        · status <span class="pill">${esc(f.subscription_status)}</span>
+        ${f.current_period_end ? ` · renews ${new Date(f.current_period_end).toLocaleDateString()}` : ""}</p>
+        ${f.stripe_customer_id ? `<button class="ghost" id="portal">Change card, plan or cancel</button>` : ""}</div>
+      ${plansHtml(f)}`;
+    bindPlanButtons();
+    const portal = document.getElementById("portal");
+    if (portal) portal.onclick = async () => {
+      try { location.href = (await call("billing-portal", { fleet_id: f.id })).url; } catch (e) { alert(e.message); }
+    };
+  },
+
+  async "/admin"(q) {
+    if (!state.admin) return (location.hash = "#/");
+    const tab = q.get("tab") || "overview";
+    const tabs = ["overview", "fleets", "users", "plans"].map((t) =>
+      `<button class="${t === tab ? "on" : ""}" data-tab="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("");
+    app.innerHTML = `<h1>Admin</h1><div class="tabs">${tabs}</div><div id="admin"></div>`;
+    app.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => (location.hash = "#/admin?tab=" + b.dataset.tab)));
+    const box = document.getElementById("admin");
+    if (tab === "overview") {
+      const { data: o, error } = await db.rpc("admin_overview");
+      if (error) return (box.innerHTML = msg(error.message));
+      box.innerHTML = `<div class="grid" style="margin-top:16px">
+        ${stat(o.fleets, "Fleets")}${stat(o.paying_fleets, "Paying fleets")}${stat(money(o.monthly_revenue_usd, "USD"), "Monthly revenue (list price)")}
+        ${stat(o.vehicles, "Vehicles")}${stat(o.users, "People")}${stat(o.drivers_online, "Reporting in the last 15 min")}${stat(o.urgent_now, "Urgent right now")}</div>`;
+    }
+    if (tab === "fleets") {
+      await loadPlans();
+      const { data: fleets } = await db.from("fleets").select("*").order("created_at", { ascending: false });
+      const { data: vs } = await db.from("vehicles").select("fleet_id");
+      const counts = {}; (vs || []).forEach((v) => (counts[v.fleet_id] = (counts[v.fleet_id] || 0) + 1));
+      const { data: owners } = await db.from("profiles").select("id, email, full_name");
+      const own = Object.fromEntries((owners || []).map((p) => [p.id, p]));
+      box.innerHTML = `<div class="panel" style="margin-top:16px"><table><tr><th>Fleet</th><th>Owner</th><th>Vehicles</th><th>Plan</th><th>Status</th><th>Created</th></tr>
+        ${(fleets || []).map((f) => `<tr><td><b>${esc(f.name)}</b></td><td>${esc(own[f.owner_id]?.email || "")}</td>
+          <td>${counts[f.id] || 0} / ${f.vehicle_limit}</td>
+          <td><select data-fleet="${f.id}">${state.plans.map((p) => `<option value="${esc(p.id)}" ${p.id === f.plan ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></td>
+          <td><span class="pill">${esc(f.subscription_status)}</span></td><td class="muted small">${when(f.created_at)}</td></tr>`).join("")}</table>
+        <p class="muted small">Changing a plan here sets it by hand (for example a free trial or a partner). Paid plans normally change by themselves when a customer pays or cancels.</p></div>`;
+      box.querySelectorAll("select[data-fleet]").forEach((s) => (s.onchange = async () => {
+        const plan = state.plans.find((p) => p.id === s.value);
+        const { error } = await db.from("fleets").update({ plan: plan.id, vehicle_limit: plan.vehicle_limit }).eq("id", s.dataset.fleet);
+        alert(error ? error.message : `Set to ${plan.name}.`);
+      }));
+    }
+    if (tab === "users") {
+      const { data: people } = await db.from("profiles").select("*").order("created_at", { ascending: false }).limit(500);
+      box.innerHTML = `<div class="panel" style="margin-top:16px"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Joined</th></tr>
+        ${(people || []).map((p) => `<tr><td>${esc(p.full_name)}</td><td>${esc(p.email)}</td><td><span class="pill">${esc(p.role)}</span></td><td class="muted small">${when(p.created_at)}</td></tr>`).join("")}</table></div>`;
+    }
+    if (tab === "plans") {
+      const { data: plans } = await db.from("plans").select("*").order("sort");
+      box.innerHTML = `<div class="panel" style="margin-top:16px">
+        <p class="muted small">Prices are what the pricing page shows (US dollars a month). The actual charge comes from the payment provider's price ID. A plan without a price ID shows as "coming soon".</p>
+        <table><tr><th>ID</th><th>Name</th><th>$ / month</th><th>Vehicles</th><th>Payment price ID</th><th>Shown</th><th></th></tr>
+        ${(plans || []).map((p) => `<tr data-plan="${esc(p.id)}"><td>${esc(p.id)}</td>
+          <td><input name="name" value="${esc(p.name)}"></td><td><input name="price_usd_month" type="number" value="${p.price_usd_month}"></td>
+          <td><input name="vehicle_limit" type="number" value="${p.vehicle_limit}"></td><td><input name="stripe_price_id" value="${esc(p.stripe_price_id || "")}" placeholder="price_..."></td>
+          <td><input name="active" type="checkbox" ${p.active ? "checked" : ""} style="width:auto"></td><td><button class="ghost">Save</button></td></tr>
+          <tr><td></td><td colspan="6"><input name="features" data-for="${esc(p.id)}" value="${esc(p.features)}"></td></tr>`).join("")}</table></div>`;
+      box.querySelectorAll("tr[data-plan] button").forEach((b) => (b.onclick = async () => {
+        const tr = b.closest("tr"); const id = tr.dataset.plan;
+        const get = (n) => tr.querySelector(`[name=${n}]`);
+        const { error } = await db.from("plans").update({
+          name: get("name").value, price_usd_month: Number(get("price_usd_month").value),
+          vehicle_limit: Number(get("vehicle_limit").value), stripe_price_id: get("stripe_price_id").value || null,
+          active: get("active").checked, features: box.querySelector(`[data-for="${id}"]`).value,
+        }).eq("id", id);
+        alert(error ? error.message : "Saved.");
+      }));
+    }
+  },
+};
+
+// ---------------------------------------------------------------- pieces
+const stat = (v, label) => `<div class="panel stat"><b>${v}</b><span>${label}</span></div>`;
+const planName = (id) => state.plans.find((p) => p.id === id)?.name || id || "Free";
+
+function fleetHeader(title) {
+  const pick = state.fleets.length > 1
+    ? `<select id="fleetpick" style="width:auto">${state.fleets.map((f) => `<option value="${f.id}" ${f.id === state.fleet.id ? "selected" : ""}>${esc(f.name)}</option>`).join("")}</select>` : "";
+  setTimeout(() => {
+    const s = document.getElementById("fleetpick");
+    if (s) s.onchange = () => { localStorage.setItem("fleet", s.value); state.fleet = state.fleets.find((f) => f.id === s.value); route(); };
+  });
+  return `<div class="spread"><div><h1>${esc(title)}</h1><p class="muted">${esc(state.fleet.name)} · ${esc(planName(state.fleet.plan))} plan</p></div>${pick}</div>`;
+}
+
+async function needFleet() {
+  if (!state.user) { location.hash = "#/login"; return false; }
+  if (!state.fleet) { location.hash = state.admin ? "#/admin" : "#/start"; return false; }
+  if (!state.plans.length) await loadPlans();
+  return true;
+}
+
+async function fleetVehicles() {
+  const { data } = await db.from("vehicles").select("id, name").eq("fleet_id", state.fleet.id);
+  return Object.fromEntries((data || []).map((v) => [v.id, v.name]));
+}
+
+async function driverNames() {
+  const { data: members } = await db.from("fleet_members").select("user_id").eq("fleet_id", state.fleet.id);
+  const uids = (members || []).map((m) => m.user_id);
+  if (!uids.length) return {};
+  const { data } = await db.from("profiles").select("id, full_name").in("id", uids);
+  return Object.fromEntries((data || []).map((p) => [p.id, p.full_name || "Driver"]));
+}
+
+// The list drivers see when the fleet hasn't made its own. Same as CheckItem.standard in the app.
+const GROUPS = ["Outside", "Inside", "Safety and papers", "Finishing up"];
+const DEFAULT_CHECKLIST = [
+  ["tyres", "Tyres", "No flat or low tyre, no cuts or bulges", "circle.circle", 0, "in"],
+  ["lights", "Lights and indicators", "Headlights, brake lights and indicators work", "headlight.high.beam.fill", 0, "in"],
+  ["body", "Body and mirrors", "No new dents, scratches or broken mirrors", "car.side", 0, "both"],
+  ["glass", "Windscreen and wipers", "No cracks, wipers clean the glass", "windshield.front.and.wiper", 0, "in"],
+  ["leaks", "Nothing leaking", "No puddle of oil, coolant or fuel under the car", "drop.fill", 0, "in"],
+  ["warning_lights", "Dashboard warning lights", "No warning lights stay on after starting", "exclamationmark.triangle.fill", 1, "in"],
+  ["brakes", "Brakes", "Pedal feels firm, handbrake holds", "exclamationmark.brakesignal", 1, "in"],
+  ["seatbelts", "Seat belts", "All belts lock and release", "figure.seated.seatbelt", 1, "in"],
+  ["horn", "Horn", "Horn sounds", "speaker.wave.2.fill", 1, "in"],
+  ["ac", "Air conditioning", "Blows cold air", "snowflake", 1, "in"],
+  ["clean", "Clean inside", "No rubbish, seats and floor clean", "sparkles", 1, "both"],
+  ["kit", "Safety kit", "Fire extinguisher, first aid kit and warning triangle on board", "cross.case.fill", 2, "in"],
+  ["papers", "Papers", "Registration card and your licence with you", "doc.text.fill", 2, "in"],
+  ["drive_problems", "No problems on the road", "No noises, shaking or warning lights while driving", "road.lanes", 3, "out"],
+  ["parked", "Parked safely", "Parked in the right place, handbrake on", "parkingsign.circle.fill", 3, "out"],
+  ["locked", "Lights off and locked", "Lights and AC off, windows closed, car locked", "lock.fill", 3, "out"],
+  ["keys", "Keys handed in", "Keys and fuel card back where they belong", "key.fill", 3, "out"],
+].map(([id, label, hint, icon, g, phase]) => ({ id, label, hint, icon, group: GROUPS[g], phase }));
+
+async function todayChecks(ids) {
+  if (!ids.length) return {};
+  const start = new Date(); start.setHours(0, 0, 0, 0);
+  const { data } = await db.from("vehicle_checks").select("vehicle_id, kind, created_at, issue_count")
+    .in("vehicle_id", ids).gte("created_at", start.toISOString()).order("created_at");
+  const out = {}; (data || []).forEach((c) => (out[c.vehicle_id] ||= []).push(c));
+  return out;
+}
+
+function checkBadge(list, hasDriver) {
+  if (!list?.length) return hasDriver ? `<span class="muted small">Not yet</span>` : "–";
+  const last = list[list.length - 1];
+  const problems = list.reduce((n, c) => n + c.issue_count, 0);
+  const t = new Date(last.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return `<span class="pill ${problems ? "warn" : "good"}">${last.kind === "check_in" ? "In" : "Out"} ${t}${problems ? ` · ${problems} problem${problems === 1 ? "" : "s"}` : ""}</span>`;
+}
+
+function checksTable(checks, vehicles, names) {
+  if (!checks.length) return `<div class="panel"><p class="muted">No checks yet. Drivers check in and out from the Live screen of the Carlume app.</p></div>`;
+  return `<div class="panel"><table><tr><th>When</th><th></th><th>Vehicle</th><th>Driver</th><th>Result</th><th>Odometer</th><th>Fuel</th></tr>
+    ${checks.map((c) => { const bad = (c.items || []).filter((a) => a.result === "issue"); return `
+      <tr class="click" data-check="${esc(c.id)}"><td>${when(c.created_at)}</td>
+      <td>${c.kind === "check_in" ? "☀️ In" : "🌙 Out"}</td><td>${esc(vehicles[c.vehicle_id] || "")}</td>
+      <td>${esc(names[c.driver_id] || "")}</td>
+      <td>${bad.length ? `<span class="pill warn">${bad.length} problem${bad.length === 1 ? "" : "s"}</span> <span class="small">${esc(bad.map((a) => a.label).join(", "))}</span>` : `<span class="pill good">All OK</span>`}</td>
+      <td>${km(c.odometer_km)}</td><td>${c.fuel_pct != null ? Math.round(c.fuel_pct) + "%" : "–"}</td></tr>`; }).join("")}</table></div>`;
+}
+
+function bindCheckRows() {
+  app.querySelectorAll("tr[data-check]").forEach((tr) => (tr.onclick = (e) => { e.stopPropagation(); location.hash = "#/check/" + tr.dataset.check; }));
+}
+
+function tripsTable(trips, vehicles, names) {
+  if (!trips.length) return `<div class="panel"><p class="muted">No trips yet. They appear after each drive of 2 minutes or more.</p></div>`;
+  return `<div class="panel"><table><tr><th>Start</th><th>Vehicle</th><th>Driver</th><th>Distance</th><th>Time</th><th>Score</th><th>Hard events</th><th>Fuel cost</th></tr>
+    ${trips.map((t) => `<tr><td>${when(t.started_at)}</td><td>${esc(vehicles[t.vehicle_id] || "")}</td><td>${esc(names[t.driver_id] || "")}</td>
+      <td>${km(t.km)}</td><td>${Math.round(t.minutes)} min</td><td><b>${t.score}</b></td><td>${t.harsh_accel + t.harsh_brake}</td>
+      <td>${t.cost != null ? money(t.cost, t.currency) : "–"}</td></tr>`).join("")}</table></div>`;
+}
+
+function plansHtml(fleet) {
+  return `<div class="plans">${state.plans.map((p) => `
+    <div class="panel plan ${fleet?.plan === p.id ? "current" : ""}">
+      <h3>${esc(p.name)}</h3>
+      <div class="price">${Number(p.price_usd_month) ? "$" + esc(p.price_usd_month) : "Free"}<span class="muted small">${Number(p.price_usd_month) ? " / month" : ""}</span></div>
+      <p class="muted">Up to ${p.vehicle_limit} vehicles</p>
+      <p class="small">${esc(p.features)}</p>
+      ${fleet?.plan === p.id ? `<span class="pill">Your plan</span>`
+        : Number(p.price_usd_month) === 0 ? (fleet ? "" : `<a class="btn" href="#/login?new=1">Start free</a>`)
+        : p.stripe_price_id ? `<button class="btn" data-plan="${esc(p.id)}">${fleet ? "Choose" : "Subscribe"}</button>`
+        : `<span class="pill">Coming soon</span>`}
+    </div>`).join("")}</div>`;
+}
+
+function bindPlanButtons() {
+  app.querySelectorAll("button[data-plan]").forEach((b) => (b.onclick = async () => {
+    if (!state.user) { location.hash = "#/login?new=1"; return; }
+    if (!state.fleet) { location.hash = "#/start"; return; }
+    b.disabled = true; b.textContent = "Opening checkout…";
+    try { location.href = (await call("create-checkout", { fleet_id: state.fleet.id, plan_id: b.dataset.plan })).url; }
+    catch (e) { alert(e.message); b.disabled = false; b.textContent = "Choose"; }
+  }));
+}
+
+async function addVehicle() {
+  const name = prompt("Vehicle name, for example Van 3");
+  if (!name) return;
+  const plate = prompt("Number plate (optional)") || "";
+  const { data, error } = await db.from("vehicles").insert({ fleet_id: state.fleet.id, name, plate }).select().single();
+  if (error) return alert(error.message);
+  alert(`${data.name} added. Driver code: ${data.join_code}\n\nThe driver signs in to the Carlume iPhone app as a driver and enters this code.`);
+  route();
+}
+
+// ---------------------------------------------------------------- router
+async function route() {
+  const raw = (location.hash || "#/").slice(1);
+  const [path, query] = raw.split("?");
+  const q = new URLSearchParams(query || "");
+  const parts = path.split("/").filter(Boolean);
+  const key = "/" + (parts[0] || "");
+  drawNav();
+  const page = pages[key] || pages["/"];
+  app.innerHTML = `<p class="muted">Loading…</p>`;
+  try { await page(q, parts[1]); } catch (e) { app.innerHTML = msg(e.message); }
+  drawNav();
+}
+
+db.auth.onAuthStateChange(async (event) => {
+  if (event === "SIGNED_IN" || event === "SIGNED_OUT") { await loadMe(); drawNav(); }
+});
+window.addEventListener("hashchange", route);
+setInterval(() => { if (["#/dashboard", "#/alerts", "#/checks"].some((h) => (location.hash || "").startsWith(h))) route(); }, 30000);
+await loadMe();
+route();

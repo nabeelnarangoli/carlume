@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Carlume connects to Wi-Fi OBD readers on the reader's own Wi-Fi network to read your car's data.</string>
+	<key>CarlumeServerURL</key>
+	<string>https://wrpbheulxicxyocwutxe.supabase.co</string>
+	<key>CarlumeServerKey</key>
+	<string>eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndycGJoZXVseGljeHlvY3d1dHhlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc4MjM3NjcsImV4cCI6MjExMzM5OTc2N30.wr7hxuHbQHVgfp63L6R4wYK_btT52KsDlKqm07a1bEw</string>
+	<key>CarlumeWebURL</key>
+	<string></string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+</dict>
+</plist>

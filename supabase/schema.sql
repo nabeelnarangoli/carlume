@@ -1,0 +1,377 @@
+-- Carlume fleet mode: database for Supabase (Postgres).
+-- Run once in a new Supabase project: SQL editor > paste > Run.
+-- Every table has row-level security, so the app's public key can only reach a user's own data.
+
+create extension if not exists pgcrypto;
+
+-- People ---------------------------------------------------------------------------------
+create table if not exists public.profiles (
+  id uuid primary key references auth.users on delete cascade,
+  full_name text not null default '',
+  email text not null default '',
+  role text not null default 'driver' check (role in ('driver', 'manager')),
+  created_at timestamptz not null default now()
+);
+
+-- Fleets and who belongs to them -----------------------------------------------------------
+create table if not exists public.fleets (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  country text not null default 'XX',
+  owner_id uuid not null references auth.users on delete cascade,
+  plan text not null default 'free',            -- a row in public.plans
+  vehicle_limit int not null default 2,          -- set from the plan; the free plan allows 2
+  subscription_status text not null default 'none', -- none, trialing, active, past_due, canceled
+  stripe_customer_id text,
+  stripe_subscription_id text,
+  current_period_end timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.fleet_members (
+  fleet_id uuid references public.fleets on delete cascade,
+  user_id uuid references auth.users on delete cascade,
+  role text not null check (role in ('driver', 'manager')),
+  created_at timestamptz not null default now(),
+  primary key (fleet_id, user_id)
+);
+
+-- Vehicles. A driver joins one with its 6-character code. -----------------------------------
+create or replace function public.new_join_code() returns text language sql volatile set search_path = public as $$
+  select string_agg(substr('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 1 + floor(random() * 32)::int, 1), '')
+  from generate_series(1, 6)
+$$;
+
+create table if not exists public.vehicles (
+  id uuid primary key default gen_random_uuid(),
+  fleet_id uuid not null references public.fleets on delete cascade,
+  name text not null,
+  plate text not null default '',
+  make text not null default '',
+  model text not null default '',
+  year text not null default '',
+  vin text not null default '',
+  join_code text not null unique default public.new_join_code(),
+  driver_id uuid references auth.users on delete set null,
+  created_at timestamptz not null default now()
+);
+
+-- Latest state of each vehicle, sent by the driver's phone about once a minute. -------------
+create table if not exists public.vehicle_status (
+  vehicle_id uuid primary key references public.vehicles on delete cascade,
+  driver_id uuid references auth.users on delete set null,
+  updated_at timestamptz not null default now(),
+  connected boolean not null default false,
+  engine_running boolean not null default false,
+  status text not null default 'ok' check (status in ('ok', 'warning', 'urgent')),
+  battery_v real,
+  fuel_pct real,
+  odometer_km real,
+  coolant_c real,
+  speed_kmh real,
+  mil_on boolean,
+  codes jsonb not null default '[]',            -- [{code, kind, text, verdict}]
+  next_service text,
+  service_state text,
+  battery_grade text,
+  last_trip jsonb
+);
+
+create table if not exists public.trips (
+  id uuid primary key,
+  vehicle_id uuid not null references public.vehicles on delete cascade,
+  driver_id uuid references auth.users on delete set null,
+  started_at timestamptz not null,
+  ended_at timestamptz not null,
+  km real not null default 0,
+  minutes real not null default 0,
+  score int not null default 0,
+  idle_pct real not null default 0,
+  harsh_accel int not null default 0,
+  harsh_brake int not null default 0,
+  litres real,
+  cost real,
+  currency text
+);
+
+create table if not exists public.alerts (
+  id uuid primary key default gen_random_uuid(),
+  vehicle_id uuid not null references public.vehicles on delete cascade,
+  driver_id uuid references auth.users on delete set null,
+  created_at timestamptz not null default now(),
+  level text not null check (level in ('info', 'warning', 'danger')),
+  message text not null,
+  advice text not null default ''
+);
+
+create index if not exists trips_vehicle_idx on public.trips (vehicle_id, started_at desc);
+create index if not exists alerts_vehicle_idx on public.alerts (vehicle_id, created_at desc);
+
+-- Helpers for the access rules --------------------------------------------------------------
+create or replace function public.is_fleet_manager(f uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from fleet_members where fleet_id = f and user_id = auth.uid() and role = 'manager')
+$$;
+
+create or replace function public.manages_vehicle(v uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from vehicles x join fleet_members m on m.fleet_id = x.fleet_id
+                 where x.id = v and m.user_id = auth.uid() and m.role = 'manager')
+$$;
+
+create or replace function public.drives_vehicle(v uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from vehicles where id = v and driver_id = auth.uid())
+$$;
+
+-- Access rules ------------------------------------------------------------------------------
+alter table public.profiles enable row level security;
+alter table public.fleets enable row level security;
+alter table public.fleet_members enable row level security;
+alter table public.vehicles enable row level security;
+alter table public.vehicle_status enable row level security;
+alter table public.trips enable row level security;
+alter table public.alerts enable row level security;
+
+-- Profiles: your own; managers can see the names of drivers in their fleets.
+create policy "own profile" on public.profiles for all using (id = auth.uid()) with check (id = auth.uid());
+create policy "managers see their drivers" on public.profiles for select using (
+  exists (select 1 from fleet_members d join fleet_members m on m.fleet_id = d.fleet_id
+          where d.user_id = profiles.id and m.user_id = auth.uid() and m.role = 'manager'));
+
+-- Fleets: members can see; managers can rename.
+create policy "members see fleet" on public.fleets for select using (
+  exists (select 1 from fleet_members where fleet_id = fleets.id and user_id = auth.uid()));
+create policy "managers update fleet" on public.fleets for update using (public.is_fleet_manager(id));
+
+create policy "see own memberships" on public.fleet_members for select using (
+  user_id = auth.uid() or public.is_fleet_manager(fleet_id));
+create policy "managers remove members" on public.fleet_members for delete using (public.is_fleet_manager(fleet_id));
+create policy "leave a fleet" on public.fleet_members for delete using (user_id = auth.uid());
+
+-- Vehicles: managers add, edit and remove; drivers see the one they drive.
+create policy "managers manage vehicles" on public.vehicles for all
+  using (public.is_fleet_manager(fleet_id)) with check (public.is_fleet_manager(fleet_id));
+create policy "driver sees own vehicle" on public.vehicles for select using (driver_id = auth.uid());
+
+-- Status, trips and alerts: the driver writes, managers read.
+create policy "driver writes status" on public.vehicle_status for all
+  using (public.drives_vehicle(vehicle_id)) with check (public.drives_vehicle(vehicle_id));
+create policy "managers read status" on public.vehicle_status for select using (public.manages_vehicle(vehicle_id));
+
+create policy "driver writes trips" on public.trips for insert with check (public.drives_vehicle(vehicle_id));
+create policy "driver reads own trips" on public.trips for select using (driver_id = auth.uid());
+create policy "driver updates own trips" on public.trips for update
+  using (driver_id = auth.uid() and public.drives_vehicle(vehicle_id))
+  with check (driver_id = auth.uid() and public.drives_vehicle(vehicle_id));
+create policy "managers read trips" on public.trips for select using (public.manages_vehicle(vehicle_id));
+
+create policy "driver writes alerts" on public.alerts for insert with check (public.drives_vehicle(vehicle_id));
+create policy "managers read alerts" on public.alerts for select using (public.manages_vehicle(vehicle_id));
+
+-- Actions the app calls --------------------------------------------------------------------
+-- A new manager makes a fleet and becomes its manager.
+create or replace function public.create_fleet(fleet_name text, fleet_country text)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare f uuid;
+begin
+  if auth.uid() is null then raise exception 'Sign in first'; end if;
+  insert into fleets (name, country, owner_id) values (fleet_name, fleet_country, auth.uid()) returning id into f;
+  insert into fleet_members (fleet_id, user_id, role) values (f, auth.uid(), 'manager');
+  return f;
+end $$;
+
+-- A driver joins a vehicle with its code. The previous driver of that vehicle, if any, is replaced.
+create or replace function public.join_vehicle(code text)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare v vehicles;
+begin
+  if auth.uid() is null then raise exception 'Sign in first'; end if;
+  select * into v from vehicles where join_code = upper(trim(code));
+  if not found then raise exception 'No vehicle has that code'; end if;
+  update vehicles set driver_id = null where driver_id = auth.uid() and id <> v.id;
+  update vehicles set driver_id = auth.uid() where id = v.id;
+  insert into fleet_members (fleet_id, user_id, role) values (v.fleet_id, auth.uid(), 'driver')
+    on conflict (fleet_id, user_id) do nothing;
+  return v.id;
+end $$;
+
+-- A driver stops driving a vehicle.
+create or replace function public.leave_vehicle()
+returns void language sql security definer set search_path = public as $$
+  update vehicles set driver_id = null where driver_id = auth.uid()
+$$;
+
+-- A manager gives a vehicle a new code (the old one stops working).
+create or replace function public.new_vehicle_code(v uuid)
+returns text language plpgsql security definer set search_path = public as $$
+declare c text;
+begin
+  if not public.manages_vehicle(v) then raise exception 'Not your vehicle'; end if;
+  c := public.new_join_code();
+  update vehicles set join_code = c where id = v;
+  return c;
+end $$;
+
+grant execute on function public.create_fleet(text, text), public.join_vehicle(text),
+  public.leave_vehicle(), public.new_vehicle_code(uuid) to authenticated;
+
+-- A profile row for every new account, with the role chosen at sign-up.
+create or replace function public.handle_new_user() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into profiles (id, full_name, email, role)
+  values (new.id, coalesce(new.raw_user_meta_data->>'full_name', ''), coalesce(new.email, ''),
+          case when new.raw_user_meta_data->>'role' = 'manager' then 'manager' else 'driver' end)
+  on conflict (id) do nothing;
+  return new;
+end $$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+
+-- ========================================================================================
+-- SaaS: plans, subscriptions and the admin (the app's owner)
+-- ========================================================================================
+
+-- People who can see and manage everything in the web app's Admin pages.
+create table if not exists public.admins (
+  user_id uuid primary key references auth.users on delete cascade
+);
+alter table public.admins enable row level security;
+
+create or replace function public.is_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from admins where user_id = auth.uid())
+$$;
+grant execute on function public.is_admin() to authenticated;
+
+create policy "admins see admins" on public.admins for select using (public.is_admin());
+
+-- Plans shown on the pricing page. Prices are in US dollars a month; the real charge comes
+-- from the payment provider's price (stripe_price_id), set up by the admin.
+create table if not exists public.plans (
+  id text primary key,
+  name text not null,
+  price_usd_month numeric not null default 0,
+  vehicle_limit int not null,
+  stripe_price_id text,
+  features text not null default '',
+  sort int not null default 0,
+  active boolean not null default true
+);
+alter table public.plans enable row level security;
+create policy "anyone sees plans" on public.plans for select using (true);
+create policy "admins edit plans" on public.plans for all using (public.is_admin()) with check (public.is_admin());
+
+insert into public.plans (id, name, price_usd_month, vehicle_limit, features, sort) values
+  ('free', 'Free', 0, 2, 'Up to 2 vehicles, live status, alerts, trips', 0),
+  ('fleet10', 'Fleet 10', 29, 10, 'Up to 10 vehicles, everything in Free, reports and exports', 1),
+  ('fleet50', 'Fleet 50', 99, 50, 'Up to 50 vehicles, everything in Fleet 10, priority support', 2)
+on conflict (id) do nothing;
+
+-- Admins see and change everything.
+create policy "admins all fleets" on public.fleets for all using (public.is_admin()) with check (public.is_admin());
+create policy "admins all members" on public.fleet_members for all using (public.is_admin()) with check (public.is_admin());
+create policy "admins all vehicles" on public.vehicles for all using (public.is_admin()) with check (public.is_admin());
+create policy "admins all status" on public.vehicle_status for select using (public.is_admin());
+create policy "admins all trips" on public.trips for select using (public.is_admin());
+create policy "admins all alerts" on public.alerts for select using (public.is_admin());
+create policy "admins all profiles" on public.profiles for select using (public.is_admin());
+
+-- Managers can't raise their own limits: plan, limit and billing fields change only through
+-- the payment webhook (service role) or an admin.
+create or replace function public.protect_fleet_billing() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.role() = 'service_role' or public.is_admin() then return new; end if;
+  new.plan := old.plan;
+  new.vehicle_limit := old.vehicle_limit;
+  new.subscription_status := old.subscription_status;
+  new.stripe_customer_id := old.stripe_customer_id;
+  new.stripe_subscription_id := old.stripe_subscription_id;
+  new.current_period_end := old.current_period_end;
+  return new;
+end $$;
+drop trigger if exists fleets_protect_billing on public.fleets;
+create trigger fleets_protect_billing before update on public.fleets
+  for each row execute function public.protect_fleet_billing();
+
+-- A fleet can't have more vehicles than its plan allows.
+create or replace function public.check_vehicle_limit() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare lim int; n int;
+begin
+  select vehicle_limit into lim from fleets where id = new.fleet_id;
+  select count(*) into n from vehicles where fleet_id = new.fleet_id;
+  if n >= lim then
+    raise exception 'Your plan allows % vehicles. Upgrade the plan in the Carlume web app to add more.', lim;
+  end if;
+  return new;
+end $$;
+drop trigger if exists vehicles_limit on public.vehicles;
+create trigger vehicles_limit before insert on public.vehicles
+  for each row execute function public.check_vehicle_limit();
+
+-- Numbers for the admin dashboard.
+create or replace function public.admin_overview()
+returns json language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Admins only'; end if;
+  return json_build_object(
+    'fleets', (select count(*) from fleets),
+    'paying_fleets', (select count(*) from fleets where subscription_status in ('active', 'trialing')),
+    'vehicles', (select count(*) from vehicles),
+    'users', (select count(*) from profiles),
+    'drivers_online', (select count(*) from vehicle_status where updated_at > now() - interval '15 minutes'),
+    'monthly_revenue_usd', (select coalesce(sum(p.price_usd_month), 0) from fleets f join plans p on p.id = f.plan
+                            where f.subscription_status = 'active'),
+    'urgent_now', (select count(*) from vehicle_status where status = 'urgent' and updated_at > now() - interval '1 hour')
+  );
+end $$;
+grant execute on function public.admin_overview() to authenticated;
+
+-- After you create your own account, make yourself admin once (SQL editor):
+--   insert into public.admins (user_id) select id from auth.users where email = 'YOUR EMAIL';
+
+-- Daily vehicle checks ---------------------------------------------------------------------
+-- A driver does a short walk-round check when starting the day (check-in) and when finishing
+-- (check-out). Each answer is kept as JSON: [{id, label, icon, result: ok|issue|na, note}].
+-- A fleet can use its own list of items (fleets.checklist); empty means the app's default list.
+alter table public.fleets add column if not exists checklist jsonb;
+
+create table if not exists public.vehicle_checks (
+  id uuid primary key default gen_random_uuid(),
+  vehicle_id uuid not null references public.vehicles on delete cascade,
+  driver_id uuid references auth.users on delete set null,
+  kind text not null check (kind in ('check_in', 'check_out')),
+  created_at timestamptz not null default now(),
+  odometer_km numeric,
+  fuel_pct numeric,
+  battery_v numeric,
+  codes text[] not null default '{}',
+  items jsonb not null default '[]',
+  issue_count int not null default 0,
+  notes text not null default '',
+  shift_minutes int
+);
+create index if not exists checks_vehicle_idx on public.vehicle_checks (vehicle_id, created_at desc);
+alter table public.vehicle_checks enable row level security;
+
+create policy "driver adds checks" on public.vehicle_checks for insert
+  with check (public.drives_vehicle(vehicle_id) and driver_id = auth.uid());
+create policy "driver reads own checks" on public.vehicle_checks for select using (driver_id = auth.uid());
+create policy "managers read checks" on public.vehicle_checks for select using (public.manages_vehicle(vehicle_id));
+create policy "admins all checks" on public.vehicle_checks for select using (public.is_admin());
+
+-- Who may call the functions: nobody signed out; signed-in users only what the apps use.
+-- (The access-rule helpers must stay callable by signed-in users because the rules use them.)
+revoke execute on all functions in schema public from public, anon;
+revoke execute on function public.handle_new_user(), public.protect_fleet_billing(),
+  public.check_vehicle_limit() from authenticated;
+grant execute on function public.create_fleet(text, text), public.join_vehicle(text), public.leave_vehicle(),
+  public.new_vehicle_code(uuid), public.is_admin(), public.admin_overview(), public.is_fleet_manager(uuid),
+  public.manages_vehicle(uuid), public.drives_vehicle(uuid), public.new_join_code() to authenticated;
+alter default privileges in schema public revoke execute on functions from public, anon;

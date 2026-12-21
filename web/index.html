@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Carlume Fleet</title>
+  <meta name="description" content="Carlume Fleet: every vehicle's health, warnings, fault codes, service and trips in one place.">
+  <link rel="stylesheet" href="style.css">
+  <script src="config.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/">
+      <svg viewBox="0 0 64 32" width="40" height="20" aria-hidden="true">
+        <path d="M4 26V16l6-5h24l10 8h12l4 3v4z" fill="none" stroke="#5ad3ff" stroke-width="3" stroke-linejoin="round"/>
+        <circle cx="16" cy="26" r="4" fill="#0b1426" stroke="#5ad3ff" stroke-width="3"/>
+        <circle cx="48" cy="26" r="4" fill="#0b1426" stroke="#5ad3ff" stroke-width="3"/>
+      </svg>
+      Carlume <span>Fleet</span>
+    </a>
+    <nav id="nav"></nav>
+  </header>
+  <main id="app"><p class="muted">Loading…</p></main>
+  <footer class="foot">Carlume only reads from vehicles. It never changes or clears anything in a car.</footer>
+</body>
+</html>
