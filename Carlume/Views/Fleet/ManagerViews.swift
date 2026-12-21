@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// The manager's data for one fleet, refreshed every 30 seconds while on screen.
 final class FleetStore: ObservableObject {
@@ -383,7 +384,7 @@ struct ManageFleetView: View {
                         }
                         Button("New code") {
                             Task {
-                                try? await Backend.rpc("new_vehicle_code", ["v": v.id])
+                                _ = try? await Backend.rpc("new_vehicle_code", ["v": v.id])
                                 await store.load(store.fleet)
                             }
                         }
