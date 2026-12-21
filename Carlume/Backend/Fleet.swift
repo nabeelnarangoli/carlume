@@ -165,7 +165,8 @@ final class Account: ObservableObject {
     func signUp(email: String, password: String, name: String, manager: Bool, fleetName: String) async {
         await run {
             let signedIn = try await Backend.signUp(email: email, password: password, name: name,
-                                                     role: manager ? "manager" : "driver")
+                                                     role: manager ? "manager" : "driver",
+                                                     fleetName: manager ? (fleetName.isEmpty ? "\(name)'s fleet" : fleetName) : "")
             guard signedIn else {
                 // Remember the fleet name so the fleet is made at the first sign-in after confirming.
                 if manager { UserDefaults.standard.set(fleetName.isEmpty ? "\(name)'s fleet" : fleetName, forKey: Self.pendingFleetKey) }

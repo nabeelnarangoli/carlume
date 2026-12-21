@@ -52,9 +52,9 @@ enum Backend {
     }
 
     /// Creates an account. Returns false when the server wants the email confirmed first.
-    static func signUp(email: String, password: String, name: String, role: String) async throws -> Bool {
+    static func signUp(email: String, password: String, name: String, role: String, fleetName: String = "") async throws -> Bool {
         let body: [String: Any] = ["email": email, "password": password,
-                                   "data": ["full_name": name, "role": role]]
+                                   "data": ["full_name": name, "role": role, "fleet_name": fleetName]]
         let a = try await auth("signup", body: body)
         if a.access_token != nil { try store(a); return true }
         return false
@@ -113,6 +113,12 @@ enum Backend {
     /// GET rows: path like "vehicles?select=*&fleet_id=eq.<id>".
     static func select<T: Decodable>(_ path: String, as: T.Type) async throws -> [T] {
         let data = try await raw("rest/v1/" + path, method: "GET", body: nil, token: try await token())
+        return try decoder.decode([T].self, from: data)
+    }
+
+    /// GET rows anyone may read, such as the plans, without signing in.
+    static func publicSelect<T: Decodable>(_ path: String, as: T.Type) async throws -> [T] {
+        let data = try await raw("rest/v1/" + path, method: "GET", body: nil, token: nil)
         return try decoder.decode([T].self, from: data)
     }
 

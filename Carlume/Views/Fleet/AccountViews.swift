@@ -79,73 +79,220 @@ private struct RoleCard: View {
     }
 }
 
-/// Sign in or create an account, as a driver or a manager.
+/// Sign in as a driver or a manager. Only managers can make an account here; drivers get
+/// their login from their fleet manager.
 private struct SignInForm: View {
     let manager: Bool
     @ObservedObject private var account = Account.shared
-    @State private var creating = false
-    @State private var name = ""
-    @State private var fleetName = ""
     @State private var email = ""
     @State private var password = ""
+    @State private var signingUp = false
 
     var body: some View {
         Form {
             Section {
-                if creating {
-                    TextField("Your name", text: $name).textContentType(.name)
-                    if manager {
-                        TextField("Company or fleet name", text: $fleetName).textContentType(.organizationName)
-                    }
-                }
-                TextField(manager || creating ? "Email" : "Driver ID or email", text: $email)
-                    .textContentType(.username).keyboardType(manager || creating ? .emailAddress : .asciiCapable)
+                TextField(manager ? "Email" : "Driver ID or email", text: $email)
+                    .textContentType(.username).keyboardType(manager ? .emailAddress : .asciiCapable)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("Password", text: $password)
-                    .textContentType(creating ? .newPassword : .password)
+                SecureField("Password", text: $password).textContentType(.password)
                 Button {
-                    Task {
-                        if creating {
-                            await account.signUp(email: email, password: password, name: name,
-                                                 manager: manager, fleetName: fleetName)
-                        } else {
-                            await account.signIn(email: email, password: password)
-                        }
-                    }
+                    Task { await account.signIn(email: email, password: password) }
                 } label: {
                     HStack {
-                        Text(creating ? "Create account" : "Sign in").bold()
+                        Text("Sign in").bold()
                         if account.busy { Spacer(); ProgressView() }
                     }
                 }
-                .disabled(account.busy || email.isEmpty || password.count < 6 || (creating && name.isEmpty))
+                .disabled(account.busy || email.isEmpty || password.isEmpty)
                 if let m = account.message { Text(m).font(.footnote).foregroundStyle(.orange) }
             } header: {
                 Label(manager ? "Fleet manager" : "Driver", systemImage: manager ? "building.2.fill" : "steeringwheel")
             } footer: {
-                Text(creating
-                     ? "Password: at least 6 characters."
-                     : (manager ? "Use the same account as the Carlume web portal."
-                                : "Use the driver ID and password your manager gave you."))
+                Text(manager ? "Use the same account as the Carlume web portal."
+                             : "Use the driver ID and password your fleet manager gave you.")
             }
 
-            Section {
-                if manager {
-                    Button(creating ? "I already have an account" : "Create a manager account") { creating.toggle() }
+            if manager {
+                Section {
+                    Button { signingUp = true } label: {
+                        Label("Create a manager account", systemImage: "person.badge.plus")
+                    }
+                    Button("Forgot password") { Task { await account.resetPassword(email: email) } }
+                        .disabled(email.isEmpty)
+                } footer: {
+                    Text("New to Carlume? Create an account, pick a plan and add your vehicles and drivers.")
                 }
-                if !creating {
-                    if manager || email.contains("@") {
-                        Button("Forgot password") { Task { await account.resetPassword(email: email) } }
-                            .disabled(email.isEmpty)
-                    } else {
-                        Text("Forgot your password? Ask your manager to set a new one.")
-                            .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Section {
+                    Label {
+                        Text("Don't have an account, or forgot your password? Contact your fleet manager. They create driver logins and can set a new password.")
+                            .font(.footnote)
+                    } icon: {
+                        Image(systemName: "person.crop.circle.badge.questionmark").foregroundStyle(.orange)
                     }
                 }
             }
         }
-        .navigationTitle(creating ? "Create account" : "Sign in")
+        .navigationTitle("Sign in")
         .onAppear { account.message = nil }
+        .navigationDestination(isPresented: $signingUp) { ManagerSignUpView() }
+    }
+}
+
+// MARK: - Manager sign-up: details, then plan, then payment
+
+struct PlanRow: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let price_usd_month: Double
+    let vehicle_limit: Int
+    let features: String
+    var free: Bool { price_usd_month == 0 }
+}
+
+private struct ManagerSignUpView: View {
+    @ObservedObject private var account = Account.shared
+    @State private var step = 0
+    @State private var name = ""
+    @State private var company = ""
+    @State private var email = ""
+    @State private var password = ""
+    @State private var plans: [PlanRow] = []
+    @State private var plan: PlanRow?
+    @State private var loadError: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            StepBar(step: step, titles: ["Account", "Plan", "Payment"])
+                .padding(.horizontal).padding(.top, 8)
+            Group {
+                switch step {
+                case 0: detailsStep
+                case 1: planStep
+                default: paymentStep
+                }
+            }
+            .transition(.asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading)))
+        }
+        .animation(.easeInOut(duration: 0.25), value: step)
+        .navigationTitle("Create account")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { account.message = nil }
+        .task {
+            do {
+                plans = try await Backend.publicSelect("plans?select=id,name,price_usd_month,vehicle_limit,features&active=eq.true&order=sort",
+                                                       as: PlanRow.self)
+                plan = plans.first
+            } catch { loadError = error.localizedDescription }
+        }
+    }
+
+    private var detailsStep: some View {
+        Form {
+            Section {
+                TextField("Your name", text: $name).textContentType(.name)
+                TextField("Company or fleet name", text: $company).textContentType(.organizationName)
+                TextField("Email", text: $email)
+                    .textContentType(.emailAddress).keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                SecureField("Password (at least 8 characters)", text: $password).textContentType(.newPassword)
+            } footer: {
+                Text("You'll use this email and password in the app and on the Carlume web portal.")
+            }
+            Section {
+                Button { step = 1 } label: { Text("Next: choose a plan").bold().frame(maxWidth: .infinity) }
+                    .disabled(name.isEmpty || company.isEmpty || !email.contains("@") || password.count < 8)
+            }
+        }
+    }
+
+    private var planStep: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if let loadError { Text(loadError).font(.footnote).foregroundStyle(.orange) }
+                if plans.isEmpty && loadError == nil { ProgressView().padding() }
+                ForEach(plans) { p in
+                    Button { plan = p } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: plan == p ? "checkmark.circle.fill" : "circle")
+                                .font(.title2).foregroundStyle(plan == p ? Color.accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(p.name).font(.headline)
+                                    Spacer()
+                                    Text(p.free ? "Free" : "$\(Int(p.price_usd_month)) / month").font(.headline)
+                                }
+                                Text("Up to \(p.vehicle_limit) vehicles").font(.subheadline).foregroundStyle(.secondary)
+                                Text(p.features).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(14)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(plan == p ? Color.accentColor : .clear, lineWidth: 2))
+                    }
+                    .buttonStyle(.plain)
+                }
+                HStack {
+                    Button("Back") { step = 0 }
+                    Spacer()
+                    Button { step = 2 } label: { Text(plan?.free == true ? "Next: confirm" : "Next: payment").bold() }
+                        .buttonStyle(.borderedProminent).disabled(plan == nil)
+                }
+                .padding(.top, 6)
+            }
+            .padding()
+        }
+    }
+
+    private var paymentStep: some View {
+        Form {
+            if let plan {
+                Section("Your plan") {
+                    LabeledContent(plan.name, value: plan.free ? "Free" : "$\(Int(plan.price_usd_month)) / month")
+                    LabeledContent("Vehicles", value: "Up to \(plan.vehicle_limit)")
+                }
+                if !plan.free {
+                    Section {
+                        Label("Paying for a plan in the app isn't switched on yet. Your account starts on the Free plan (2 vehicles), and you can move to \(plan.name) as soon as payment is ready.",
+                              systemImage: "creditcard")
+                            .font(.footnote)
+                    }
+                }
+            }
+            Section {
+                Button {
+                    Task {
+                        UserDefaults.standard.set(plan?.id, forKey: "account.wantedPlan")
+                        await account.signUp(email: email, password: password, name: name, manager: true, fleetName: company)
+                    }
+                } label: {
+                    HStack {
+                        Text("Create my account").bold()
+                        if account.busy { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(account.busy)
+                if let m = account.message { Text(m).font(.footnote).foregroundStyle(.orange) }
+                Button("Back") { step = 1 }
+            }
+        }
+    }
+}
+
+private struct StepBar: View {
+    let step: Int
+    let titles: [String]
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(titles.indices, id: \.self) { i in
+                VStack(spacing: 4) {
+                    Capsule().fill(i <= step ? Color.accentColor : Color.secondary.opacity(0.25)).frame(height: 4)
+                    Text(titles[i]).font(.caption2.weight(i == step ? .bold : .regular))
+                        .foregroundStyle(i <= step ? .primary : .secondary)
+                }
+            }
+        }
     }
 }
 
