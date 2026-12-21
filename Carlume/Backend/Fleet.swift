@@ -113,6 +113,7 @@ final class Account: ObservableObject {
 
     private static let soloKey = "account.solo"
     private static let modeKey = "account.mode"          // a manager can switch this phone to driver mode
+    private static let pendingFleetKey = "account.pendingFleet"
 
     @Published var mode: Mode = .signedOut
     @Published var profile: Profile?
@@ -131,6 +132,12 @@ final class Account: ObservableObject {
             mode = .driver
             Task { await self.refresh() }
         }
+    }
+
+    /// Only the fleets this person manages (an admin can read every fleet, but the app shows their own).
+    private static func myFleetsPath(_ uid: String) -> String {
+        "fleets?select=id,name,country,plan,vehicle_limit,fleet_members!inner(user_id,role)"
+            + "&fleet_members.user_id=eq.\(uid)&fleet_members.role=eq.manager&order=created_at"
     }
 
     @MainActor
@@ -160,6 +167,8 @@ final class Account: ObservableObject {
             let signedIn = try await Backend.signUp(email: email, password: password, name: name,
                                                      role: manager ? "manager" : "driver")
             guard signedIn else {
+                // Remember the fleet name so the fleet is made at the first sign-in after confirming.
+                if manager { UserDefaults.standard.set(fleetName.isEmpty ? "\(name)'s fleet" : fleetName, forKey: Self.pendingFleetKey) }
                 self.message = "Check your email and tap the link to confirm your account, then sign in here."
                 return
             }
@@ -196,7 +205,12 @@ final class Account: ObservableObject {
         guard let uid = Backend.session?.userID else { mode = .signedOut; return }
         do {
             profile = try await Backend.select("profiles?select=id,full_name,role&id=eq.\(uid)", as: Profile.self).first
-            fleets = try await Backend.select("fleets?select=id,name,country,plan,vehicle_limit&order=created_at", as: Fleet.self)
+            fleets = try await Backend.select(Self.myFleetsPath(uid), as: Fleet.self)
+            if isManager, fleets.isEmpty, let pending = UserDefaults.standard.string(forKey: Self.pendingFleetKey) {
+                UserDefaults.standard.removeObject(forKey: Self.pendingFleetKey)
+                _ = try? await Backend.rpc("create_fleet", ["fleet_name": pending, "fleet_country": RegionStore.shared.countryCode])
+                fleets = try await Backend.select(Self.myFleetsPath(uid), as: Fleet.self)
+            }
             myVehicle = try await Backend.select("vehicles?select=*&driver_id=eq.\(uid)", as: FleetVehicle.self).first
             let wantsDriver = UserDefaults.standard.string(forKey: Self.modeKey) == "driver"
             mode = (isManager && !wantsDriver) ? .manager : .driver

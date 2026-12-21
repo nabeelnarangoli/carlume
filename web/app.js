@@ -51,6 +51,13 @@ async function loadMe() {
   const { data: mine } = await db.from("fleet_members").select("fleet_id").eq("user_id", user.id).eq("role", "manager");
   const ids = new Set((mine || []).map((m) => m.fleet_id));
   state.fleets = (fleets || []).filter((f) => ids.has(f.id));
+  // A manager who confirmed their email before signing in gets the fleet they named at sign-up.
+  const wanted = user.user_metadata?.fleet_name;
+  if (!state.fleets.length && wanted && profile?.role === "manager" && !localStorage.getItem("fleetMade:" + user.id)) {
+    localStorage.setItem("fleetMade:" + user.id, "1");
+    const { error } = await db.rpc("create_fleet", { fleet_name: wanted, fleet_country: "XX" });
+    if (!error) return loadMe();
+  }
   const saved = localStorage.getItem("fleet");
   state.fleet = state.fleets.find((f) => f.id === saved) || state.fleets[0] || null;
 }
@@ -132,10 +139,10 @@ const pages = {
         try {
           if (creating) {
             const { data, error } = await db.auth.signUp({ email: f.email, password: f.password,
-              options: { data: { full_name: f.name, role: "manager" } } });
+              options: { data: { full_name: f.name, role: "manager", fleet_name: f.fleet } } });
             if (error) throw error;
             if (!data.session) return draw(msg("Check your email and tap the link to confirm, then sign in.", true));
-            await db.rpc("create_fleet", { fleet_name: f.fleet, fleet_country: "XX" });
+            // loadMe below makes the fleet from the name saved with the account.
           } else {
             const { error } = await db.auth.signInWithPassword({ email: f.email, password: f.password });
             if (error) throw error;
