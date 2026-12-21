@@ -160,6 +160,8 @@ private struct ManagerSignUpView: View {
     @State private var plans: [PlanRow] = []
     @State private var plan: PlanRow?
     @State private var loadError: String?
+    @State private var paying = false
+    @State private var paid = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -245,37 +247,83 @@ private struct ManagerSignUpView: View {
     }
 
     private var paymentStep: some View {
-        Form {
-            if let plan {
-                Section("Your plan") {
-                    LabeledContent(plan.name, value: plan.free ? "Free" : "$\(Int(plan.price_usd_month)) / month")
-                    LabeledContent("Vehicles", value: "Up to \(plan.vehicle_limit)")
-                }
-                if !plan.free {
-                    Section {
-                        Label("Paying for a plan in the app isn't switched on yet. Your account starts on the Free plan (2 vehicles), and you can move to \(plan.name) as soon as payment is ready.",
-                              systemImage: "creditcard")
-                            .font(.footnote)
+        ScrollView {
+            VStack(spacing: 16) {
+                if let plan {
+                    // A card-shaped summary of what's being bought.
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Image(systemName: "car.side.fill").font(.title2)
+                            Spacer()
+                            Text(plan.free ? "FREE" : "MONTHLY").font(.caption.bold()).opacity(0.8)
+                        }
+                        Spacer(minLength: 8)
+                        Text("Carlume \(plan.name)").font(.title2.bold())
+                        Text("Up to \(plan.vehicle_limit) vehicles · \(company)").font(.subheadline).opacity(0.9)
+                        Text(plan.free ? "$0" : "$\(Int(plan.price_usd_month)) / month").font(.title.bold())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
+                    .background(LinearGradient(colors: plan.free ? [.teal, .blue] : [.indigo, .purple],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                in: RoundedRectangle(cornerRadius: 22))
+
+                    if !plan.free {
+                        Label("Demo payment: no card is asked for and no money is taken. Your account starts on the Free plan.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote).foregroundStyle(.orange)
+                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        if paid {
+                            Label("Payment done (demo)", systemImage: "checkmark.seal.fill")
+                                .font(.headline).foregroundStyle(.green)
+                                .transition(.scale.combined(with: .opacity))
+                        }
                     }
                 }
-            }
-            Section {
+
+                if let m = account.message { Text(m).font(.footnote).foregroundStyle(.orange) }
+
                 Button {
-                    Task {
-                        UserDefaults.standard.set(plan?.id, forKey: "account.wantedPlan")
-                        await account.signUp(email: email, password: password, name: name, manager: true, fleetName: company)
-                    }
+                    Task { await finish() }
                 } label: {
                     HStack {
-                        Text("Create my account").bold()
-                        if account.busy { Spacer(); ProgressView() }
+                        if paying || account.busy { ProgressView().tint(.white) }
+                        Text(buttonTitle).bold()
                     }
+                    .frame(maxWidth: .infinity).padding(.vertical, 14)
+                    .foregroundStyle(.white)
+                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 14))
                 }
-                .disabled(account.busy)
-                if let m = account.message { Text(m).font(.footnote).foregroundStyle(.orange) }
-                Button("Back") { step = 1 }
+                .disabled(paying || account.busy || plan == nil)
+
+                Button("Back") { step = 1 }.disabled(paying || account.busy)
             }
+            .padding()
+            .animation(.spring(duration: 0.4), value: paid)
         }
+    }
+
+    private var buttonTitle: String {
+        guard let plan else { return "Create my account" }
+        if paying { return "Processing payment…" }
+        if plan.free || paid { return "Create my account" }
+        return "Pay $\(Int(plan.price_usd_month)) (demo)"
+    }
+
+    @MainActor private func finish() async {
+        if let plan, !plan.free, !paid {
+            // Demo only: pretend to process a payment, then carry on.
+            paying = true
+            try? await Task.sleep(for: .seconds(1.5))
+            paying = false
+            paid = true
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            try? await Task.sleep(for: .seconds(0.6))
+        }
+        UserDefaults.standard.set(plan?.id, forKey: "account.wantedPlan")
+        await account.signUp(email: email, password: password, name: name, manager: true, fleetName: company)
     }
 }
 
