@@ -650,11 +650,38 @@ function plansHtml(fleet) {
       ${fleet?.plan === p.id ? `<span class="pill">Your plan</span>`
         : Number(p.price_usd_month) === 0 ? (fleet ? "" : `<a class="btn" href="#/login?new=1">Start free</a>`)
         : p.stripe_price_id ? `<button class="btn" data-plan="${esc(p.id)}">${fleet ? "Choose" : "Subscribe"}</button>`
-        : `<span class="pill">Coming soon</span>`}
+        : `<button class="btn" data-demo="${esc(p.id)}">${fleet ? "Choose" : "Subscribe"}</button>`}
     </div>`).join("")}</div>`;
 }
 
+// Until real payments are switched on, paid plans go through a demo checkout that takes no money.
+function demoCheckout(plan) {
+  const box = document.createElement("div");
+  box.className = "demo-overlay";
+  box.innerHTML = `<div class="panel demo-pay">
+      <div class="demo-card"><div class="small">CARLUME</div><h2>${esc(plan.name)}</h2>
+        <div>Up to ${plan.vehicle_limit} vehicles</div><div class="price">$${esc(plan.price_usd_month)}<span class="small"> / month</span></div></div>
+      <div class="msg">Demo payment: no card is asked for and no money is taken.</div>
+      <p class="row"><button class="btn" id="demoPay">Pay $${esc(plan.price_usd_month)} (demo)</button>
+        <button class="ghost" id="demoCancel">Cancel</button></p></div>`;
+  document.body.appendChild(box);
+  box.querySelector("#demoCancel").onclick = () => box.remove();
+  box.querySelector("#demoPay").onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = "Processing payment…";
+    await new Promise((r) => setTimeout(r, 1500));
+    box.querySelector(".demo-pay").innerHTML = `<div style="text-align:center;padding:20px">
+      <div style="font-size:54px">✅</div><h2>Payment done (demo)</h2>
+      <p class="muted">No money was taken. Your plan stays as it is until real payments are switched on; an admin can set the plan by hand.</p>
+      <button class="btn" id="demoDone">Done</button></div>`;
+    box.querySelector("#demoDone").onclick = () => { box.remove(); if (!state.user) location.hash = "#/login?new=1"; };
+  };
+}
+
 function bindPlanButtons() {
+  app.querySelectorAll("button[data-demo]").forEach((b) => (b.onclick = () => {
+    const plan = state.plans.find((p) => p.id === b.dataset.demo);
+    if (plan) demoCheckout(plan);
+  }));
   app.querySelectorAll("button[data-plan]").forEach((b) => (b.onclick = async () => {
     if (!state.user) { location.hash = "#/login?new=1"; return; }
     if (!state.fleet) { location.hash = "#/start"; return; }
