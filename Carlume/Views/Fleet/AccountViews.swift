@@ -1,9 +1,88 @@
 import SwiftUI
 
-/// The first screen: sign in as a driver or a manager, or use the app on your own.
+/// The first screen: pick Driver, Fleet manager or Guest.
 struct LoginView: View {
     @ObservedObject private var account = Account.shared
-    @State private var manager = false
+    @State private var role: Role?
+
+    enum Role: Hashable { case driver, manager }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 22) {
+                    VStack(spacing: 8) {
+                        Image(systemName: "car.side.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.cyan)
+                            .frame(width: 84, height: 84)
+                            .background(Color(red: 0.05, green: 0.09, blue: 0.18), in: RoundedRectangle(cornerRadius: 20))
+                        Text("Carlume").font(.largeTitle.bold())
+                        Text("Your car's health, live").foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 30)
+
+                    Text("How will you use Carlume?").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+
+                    RoleCard(icon: "steeringwheel", tint: .green, title: "Driver",
+                             text: "Sign in with your company account. Do your daily vehicle checks, and your car's status goes to your manager.",
+                             enabled: Backend.configured) { role = .driver }
+                    RoleCard(icon: "building.2.fill", tint: .indigo, title: "Fleet manager",
+                             text: "See every vehicle in your fleet: warnings, fault codes, daily checks, fuel, service and trips.",
+                             enabled: Backend.configured) { role = .manager }
+                    RoleCard(icon: "person.fill", tint: .orange, title: "Continue as guest",
+                             text: "For your own car. No account needed, and everything stays on this iPhone.",
+                             enabled: true) { account.useWithoutAccount() }
+
+                    if !Backend.configured {
+                        Text("Driver and manager sign-in need the server details in Info.plist. Guest works now.")
+                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
+                }
+                .padding()
+            }
+            .navigationDestination(item: $role) { r in SignInForm(manager: r == .manager) }
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+
+private struct RoleCard: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let text: String
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.title2.weight(.semibold)).foregroundStyle(.white)
+                    .frame(width: 52, height: 52)
+                    .background(tint.gradient, in: RoundedRectangle(cornerRadius: 14))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                    Text(text).font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+    }
+}
+
+/// Sign in or create an account, as a driver or a manager.
+private struct SignInForm: View {
+    let manager: Bool
+    @ObservedObject private var account = Account.shared
     @State private var creating = false
     @State private var name = ""
     @State private var fleetName = ""
@@ -11,91 +90,55 @@ struct LoginView: View {
     @State private var password = ""
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    VStack(spacing: 8) {
-                        Image(systemName: "car.side.fill")
-                            .font(.system(size: 44))
-                            .foregroundStyle(.cyan)
-                            .frame(width: 80, height: 80)
-                            .background(Color(red: 0.05, green: 0.09, blue: 0.18))
-                            .clipShape(RoundedRectangle(cornerRadius: 18))
-                        Text("Carlume").font(.largeTitle.bold())
-                        Text("Your car's health, live").foregroundStyle(.secondary)
+        Form {
+            Section {
+                if creating {
+                    TextField("Your name", text: $name).textContentType(.name)
+                    if manager {
+                        TextField("Company or fleet name", text: $fleetName).textContentType(.organizationName)
                     }
-                    .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
                 }
-
-                if Backend.configured {
-                    Section {
-                        Picker("I am a", selection: $manager) {
-                            Text("Driver").tag(false)
-                            Text("Fleet manager").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                    } footer: {
-                        Text(manager
-                             ? "Managers see every vehicle in their fleet: warnings, fault codes, battery, fuel, service and trips."
-                             : "Drivers use the app in the car as usual. With a code from your manager, your vehicle's status goes to your manager too.")
-                    }
-
-                    Section {
+                TextField("Email", text: $email)
+                    .textContentType(.emailAddress).keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                SecureField("Password", text: $password)
+                    .textContentType(creating ? .newPassword : .password)
+                Button {
+                    Task {
                         if creating {
-                            TextField("Your name", text: $name).textContentType(.name)
-                            if manager {
-                                TextField("Company or fleet name", text: $fleetName).textContentType(.organizationName)
-                            }
-                        }
-                        TextField("Email", text: $email)
-                            .textContentType(.emailAddress).keyboardType(.emailAddress)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        SecureField("Password", text: $password)
-                            .textContentType(creating ? .newPassword : .password)
-                        Button {
-                            Task {
-                                if creating {
-                                    await account.signUp(email: email, password: password, name: name,
-                                                         manager: manager, fleetName: fleetName)
-                                } else {
-                                    await account.signIn(email: email, password: password)
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                Text(creating ? "Create account" : "Sign in").bold()
-                                if account.busy { Spacer(); ProgressView() }
-                            }
-                        }
-                        .disabled(account.busy || email.isEmpty || password.count < 6 || (creating && name.isEmpty))
-                        if let m = account.message { Text(m).font(.footnote).foregroundStyle(.orange) }
-                    } footer: {
-                        Text(creating ? "Password: at least 6 characters." : "")
-                    }
-
-                    Section {
-                        Button(creating ? "I already have an account" : "Create an account") { creating.toggle() }
-                        if !creating {
-                            Button("Forgot password") { Task { await account.resetPassword(email: email) } }
-                                .disabled(email.isEmpty)
+                            await account.signUp(email: email, password: password, name: name,
+                                                 manager: manager, fleetName: fleetName)
+                        } else {
+                            await account.signIn(email: email, password: password)
                         }
                     }
-                } else {
-                    Section {
-                        Text("Driver and manager sign-in isn't switched on in this copy of the app yet.")
-                            .foregroundStyle(.secondary)
+                } label: {
+                    HStack {
+                        Text(creating ? "Create account" : "Sign in").bold()
+                        if account.busy { Spacer(); ProgressView() }
                     }
                 }
+                .disabled(account.busy || email.isEmpty || password.count < 6 || (creating && name.isEmpty))
+                if let m = account.message { Text(m).font(.footnote).foregroundStyle(.orange) }
+            } header: {
+                Label(manager ? "Fleet manager" : "Driver", systemImage: manager ? "building.2.fill" : "steeringwheel")
+            } footer: {
+                Text(creating
+                     ? "Password: at least 6 characters."
+                     : (manager ? "Use the same account as the Carlume web portal."
+                                : "Your manager gives you a vehicle code after you sign in."))
+            }
 
-                Section {
-                    Button("Use without an account") { account.useWithoutAccount() }
-                } footer: {
-                    Text("Everything for your own car works without an account. Your data stays on this iPhone.")
+            Section {
+                Button(creating ? "I already have an account" : "Create an account") { creating.toggle() }
+                if !creating {
+                    Button("Forgot password") { Task { await account.resetPassword(email: email) } }
+                        .disabled(email.isEmpty)
                 }
             }
-            .navigationBarHidden(true)
         }
+        .navigationTitle(creating ? "Create account" : "Sign in")
+        .onAppear { account.message = nil }
     }
 }
 
@@ -147,7 +190,7 @@ struct AccountSection: View {
         Section {
             switch account.mode {
             case .solo, .signedOut:
-                Text("Using Carlume without an account.").foregroundStyle(.secondary)
+                Text("Using Carlume as a guest.").foregroundStyle(.secondary)
                 Button("Sign in or create an account") { account.backToSignIn() }
             case .driver, .manager:
                 LabeledContent("Signed in", value: account.email)
