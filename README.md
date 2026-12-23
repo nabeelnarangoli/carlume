@@ -347,3 +347,11 @@ supabase/schema.sql           database tables and access rules (run once)
 supabase/functions/           payment functions (checkout, billing portal, webhook)
 web/                          web app for managers and admin (static files)
 ```
+
+## CarPlay
+
+Carlume shows three tabs on the car's screen: **Live** (status, coolant, battery, fuel, speed, engine speed, check engine light, fault codes, service), **Codes** and **Alerts**, with a pop-up when an urgent warning starts. It only shows what the phone already reads and never sends anything to the car.
+
+- Code: `Carlume/CarPlaySceneDelegate.swift`, scene setup in `Carlume/Info.plist`.
+- **Simulator:** the iOS Simulator build signs with `CarPlaySimulator.entitlements`. Run the app in an iPhone simulator, then choose I/O > External Displays > CarPlay.
+- **Real car:** Apple has to grant the CarPlay driving task entitlement first (request it at developer.apple.com/contact/carplay with a paid Apple Developer account). Once granted, set `CODE_SIGN_ENTITLEMENTS` for all builds to a file with `com.apple.developer.carplay-driving-task` and make sure the provisioning profile includes it.

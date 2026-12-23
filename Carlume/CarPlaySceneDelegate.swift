@@ -1,0 +1,147 @@
+import CarPlay
+import Combine
+import UIKit
+
+/// Carlume on the car's screen through CarPlay: three tabs with the key readings, the fault codes
+/// and the latest warnings, plus a pop-up when something urgent starts. It only shows what the
+/// phone already reads; nothing here sends anything to the car.
+///
+/// Uses Apple's "driving task" CarPlay category, which needs the CarPlay driving task entitlement
+/// from Apple before it runs in a real car. Xcode's CarPlay simulator works without it.
+final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
+    private var interface: CPInterfaceController?
+    private var updates: AnyCancellable?
+    private var shownUrgent: Set<String> = []
+
+    private let liveTemplate = CPInformationTemplate(title: "Live", layout: .twoColumn, items: [], actions: [])
+    private let codesTemplate = CPListTemplate(title: "Codes", sections: [])
+    private let alertsTemplate = CPListTemplate(title: "Alerts", sections: [])
+
+    private var engine: MonitorEngine { MonitorEngine.shared }
+
+    // MARK: - Connect and disconnect
+
+    func templateApplicationScene(_ scene: CPTemplateApplicationScene,
+                                  didConnect interfaceController: CPInterfaceController) {
+        interface = interfaceController
+        engine.start()      // already running when the app is open; starts it when CarPlay opens the app
+
+        liveTemplate.tabTitle = "Live"
+        liveTemplate.tabImage = UIImage(systemName: "speedometer")
+        codesTemplate.tabTitle = "Codes"
+        codesTemplate.tabImage = UIImage(systemName: "exclamationmark.triangle")
+        codesTemplate.emptyViewTitleVariants = ["No fault codes"]
+        codesTemplate.emptyViewSubtitleVariants = ["Codes show here once the reader has checked the car."]
+        alertsTemplate.tabTitle = "Alerts"
+        alertsTemplate.tabImage = UIImage(systemName: "bell")
+        alertsTemplate.emptyViewTitleVariants = ["No warnings"]
+
+        let tabs = CPTabBarTemplate(templates: [liveTemplate, codesTemplate, alertsTemplate])
+        interfaceController.setRootTemplate(tabs, animated: false, completion: nil)
+
+        // Don't redraw the car's screen more than once every 2 seconds.
+        updates = engine.objectWillChange
+            .throttle(for: .seconds(2), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.refresh() }
+            }
+        shownUrgent = Set(engine.active.filter { $0.value.level == .danger }.keys)
+        refresh()
+    }
+
+    func templateApplicationScene(_ scene: CPTemplateApplicationScene,
+                                  didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+        updates = nil
+        interface = nil
+    }
+
+    // MARK: - Filling the screens
+
+    private func refresh() {
+        guard interface != nil else { return }
+        liveTemplate.items = liveItems()
+        codesTemplate.updateSections([CPListSection(items: codeItems())])
+        alertsTemplate.updateSections(alertSections())
+        warnAboutNewUrgentProblems()
+    }
+
+    private func value(_ key: String) -> Double? { engine.values[key]?.value }
+
+    private func liveItems() -> [CPInformationItem] {
+        let d = UserDefaults.standard
+        var items: [CPInformationItem] = []
+
+        let status: String
+        if engine.enginePaused { status = "Engine off" }
+        else if engine.connected { status = engine.demoMode ? "Live (demo)" : "Live" }
+        else { status = "Reader not connected" }
+        items.append(CPInformationItem(title: "Status", detail: status))
+
+        if let c = value("coolant") {
+            let state = TempState(c, warn: d.double(forKey: AppSettings.coolantWarn),
+                                  danger: d.double(forKey: AppSettings.coolantDanger))
+            items.append(CPInformationItem(title: "Coolant", detail: "\(Units.tempText(c)) · \(state.label)"))
+        } else {
+            items.append(CPInformationItem(title: "Coolant", detail: "–"))
+        }
+
+        let volts = value("battery_v") ?? value("module_voltage")
+        let battery = BatteryState(volts: volts, engineRunning: (value("rpm") ?? 0) > 400,
+                                   chargeMin: d.double(forKey: AppSettings.batteryRunningMin))
+        items.append(CPInformationItem(title: "Battery",
+                                       detail: volts.map { String(format: "%.1f V · ", $0) + battery.label } ?? "–"))
+
+        if let f = value("fuel_level") { items.append(CPInformationItem(title: "Fuel", detail: "\(Int(f.rounded()))%")) }
+        if let s = value("speed") {
+            let shown = Units.shown(s, unit: "km/h")
+            items.append(CPInformationItem(title: "Speed", detail: "\(Int(shown.value.rounded())) \(shown.unit)"))
+        }
+        if let r = value("rpm") { items.append(CPInformationItem(title: "Engine speed", detail: "\(Int(r.rounded())) rpm")) }
+
+        let light = engine.milOn == nil ? "–" : (engine.milOn == true ? "ON" : "Off")
+        items.append(CPInformationItem(title: "Check engine light", detail: light))
+        if let v = Diagnosis.overall(engine.codes) {
+            items.append(CPInformationItem(title: "Fault codes", detail: "\(engine.codes.count) · \(v.title)"))
+        } else {
+            items.append(CPInformationItem(title: "Fault codes", detail: engine.codesChecked == nil ? "Not checked yet" : "None"))
+        }
+        let service = VehicleStore.shared.profile.service
+        if service.state != .unknown { items.append(CPInformationItem(title: "Service", detail: service.short)) }
+        return items
+    }
+
+    private func codeItems() -> [CPListItem] {
+        engine.codes.map { code in
+            CPListItem(text: "\(code.code) · \(Diagnosis.verdict(for: code).title)", detailText: code.text)
+        }
+    }
+
+    private func alertSections() -> [CPListSection] {
+        var sections: [CPListSection] = []
+        let now = engine.active.values
+            .filter { $0.level != .info }
+            .sorted { ($0.level == .danger ? 0 : 1) < ($1.level == .danger ? 0 : 1) }
+            .map { CPListItem(text: $0.message, detailText: $0.advice.isEmpty ? nil : $0.advice) }
+        if !now.isEmpty { sections.append(CPListSection(items: now, header: "Right now", sectionIndexTitle: nil)) }
+        let recent = engine.alerts.prefix(12).map { a in
+            CPListItem(text: a.message, detailText: a.time.formatted(date: .omitted, time: .shortened))
+        }
+        if !recent.isEmpty { sections.append(CPListSection(items: Array(recent), header: "Recent", sectionIndexTitle: nil)) }
+        return sections
+    }
+
+    /// A short pop-up on the car's screen when an urgent warning starts, such as an overheating engine.
+    private func warnAboutNewUrgentProblems() {
+        guard let interface else { return }
+        let urgent = engine.active.filter { $0.value.level == .danger }
+        let new = urgent.keys.filter { !shownUrgent.contains($0) }
+        shownUrgent = Set(urgent.keys)
+        guard let key = new.first, let finding = urgent[key], interface.presentedTemplate == nil else { return }
+        var lines = [finding.message]
+        if !finding.advice.isEmpty { lines.append(finding.advice) }
+        let ok = CPAlertAction(title: "OK", style: .cancel) { [weak self] _ in
+            self?.interface?.dismissTemplate(animated: true, completion: nil)
+        }
+        interface.presentTemplate(CPAlertTemplate(titleVariants: lines, actions: [ok]), animated: true, completion: nil)
+    }
+}
