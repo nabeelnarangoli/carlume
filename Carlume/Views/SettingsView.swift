@@ -14,6 +14,9 @@ struct SettingsView: View {
     @AppStorage(AppSettings.transTempEnabled) private var transTempEnabled = true
     @AppStorage(AppSettings.keepScreenOn) private var keepScreenOn = false
     @AppStorage(AppSettings.pauseWhenEngineOff) private var pauseWhenEngineOff = true
+    @AppStorage(AppSettings.harshAlerts) private var harshAlerts = true
+    @AppStorage(AppSettings.harshAccel) private var harshAccel = 11.0
+    @AppStorage(AppSettings.harshBrake) private var harshBrake = 13.0
     @State private var demo = UserDefaults.standard.bool(forKey: AppSettings.demoMode)
     @State private var showPicker = false
     @State private var showVehicle = false
@@ -21,6 +24,12 @@ struct SettingsView: View {
     @State private var useWiFi = UserDefaults.standard.string(forKey: AppSettings.readerType) == "wifi"
     @AppStorage(AppSettings.wifiHost) private var wifiHost = "192.168.0.10"
     @AppStorage(AppSettings.wifiPort) private var wifiPort = 35000
+
+    /// A speed change in one second, shown in the region's unit.
+    private func perSecond(_ kmh: Double) -> String {
+        let s = Units.shown(kmh, unit: "km/h")
+        return "\(Int(s.value.rounded())) \(s.unit) in 1 s"
+    }
 
     private var readerFooter: String {
         if useWiFi {
@@ -123,6 +132,13 @@ struct SettingsView: View {
                 Section(header: Text("Engine off"),
                         footer: Text("After a minute with the engine off (RPM 0 and the battery not charging), the app stops asking the car for data so its computers can sleep and the battery isn't drained. It then only reads the voltage at the OBD socket every 30 seconds, which the reader measures itself without waking the car, and starts reading again when the engine starts. It also warns you if the battery drops below 12.0 V while parked.")) {
                     Toggle("Pause when the engine is off", isOn: $pauseWhenEngineOff)
+                }
+
+                Section(header: Text("Harsh driving"),
+                        footer: Text("Worked out from how fast the speed changes, not from RPM, which jumps with every gear change. Each harsh start or stop lowers the trip score, with or without the alert.")) {
+                    Toggle("Alert me", isOn: $harshAlerts)
+                    Stepper("Harsh acceleration: \(perSecond(harshAccel)) faster", value: $harshAccel, in: 6...25)
+                    Stepper("Harsh braking: \(perSecond(harshBrake)) slower", value: $harshBrake, in: 6...25)
                 }
 
                 Section(header: Text("Battery")) {

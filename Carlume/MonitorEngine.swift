@@ -99,6 +99,7 @@ final class MonitorEngine: ObservableObject {
         guard !started, remote == nil else { return }
         started = true
         notifier.requestPermission()
+        trips.onHarsh = { [weak self] kind, rate, _ in self?.harshEvent(kind, rate: rate) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkServiceNow() }
         ble.onReady = { [weak self] in
             guard let self, !self.demoMode, !self.usesWiFi else { return }
@@ -756,6 +757,29 @@ final class MonitorEngine: ObservableObject {
     private var lastHoursTime: Date?
     private var pendingHours = 0.0
     let trips = TripTracker()
+    private var harshTokens: [String: Int] = [:]
+
+    /// Hard acceleration or braking: an alert (the pop-up, the Alerts tab, the manager) that
+    /// stays active for a minute. It's already counted in the trip score by the trip tracker.
+    private func harshEvent(_ kind: TripTracker.Harsh, rate: Double) {
+        guard UserDefaults.standard.bool(forKey: AppSettings.harshAlerts) else { return }
+        let key = kind == .accel ? "drive:harsh_accel" : "drive:harsh_brake"
+        let change = Units.shown(rate, unit: "km/h")
+        let amount = "\(Int(change.value.rounded())) \(change.unit) in one second"
+        let message = kind == .accel ? "Harsh acceleration: speed rose \(amount)"
+                                     : "Harsh braking: speed fell \(amount)"
+        let advice = kind == .accel
+            ? "Speed up more gently. It saves fuel, and each harsh start lowers the trip score."
+            : "Leave more distance and brake earlier. Hard braking wears brakes and tyres, and each one lowers the trip score."
+        raise(kind: key, message: message, level: .warning, advice: advice)
+        active[key] = Finding(level: .warning, message: message, advice: advice)
+        let token = (harshTokens[key] ?? 0) + 1
+        harshTokens[key] = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            guard let self, self.harshTokens[key] == token else { return }
+            self.active[key] = nil
+        }
+    }
 
     /// Keeps the saved odometer current. If the car reports its odometer (PID A6, on
     /// some 2019+ cars) that reading is used. Otherwise the odometer typed in Settings

@@ -61,6 +61,14 @@ final class TripTracker: ObservableObject {
     private var lastSpeed: Double?
     private var stoppedSince: Date?
 
+    enum Harsh { case accel, brake }
+    /// Called once for each hard acceleration or hard braking: how fast the speed changed
+    /// (km/h per second) and the speed now.
+    var onHarsh: ((Harsh, Double, Double) -> Void)?
+    private var harshSpeed: (value: Double, at: Date)?
+    private var inAccel = false
+    private var inBrake = false
+
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.key),
            let list = try? JSONDecoder().decode([Trip].self, from: data) {
@@ -89,6 +97,9 @@ final class TripTracker: ObservableObject {
                 current = Trip(start: now, end: now)
                 lastTime = nil
                 lastSpeed = nil
+                harshSpeed = nil
+                inAccel = false
+                inBrake = false
             }
         } else if current != nil {
             if stoppedSince == nil { stoppedSince = now }
@@ -110,17 +121,39 @@ final class TripTracker: ObservableObject {
                 let litresPerSecond = maf / (diesel ? 14.5 : 14.7) / (diesel ? 832 : 745)
                 t.litres = (t.litres ?? 0) + litresPerSecond * dt
             }
-            // Hard acceleration or braking: more than about 3 m/s² (11 km/h every second).
-            if let ls = lastSpeed, dt >= 0.4, dt <= 3 {
-                let rate = (speed - ls) / dt          // km/h per second
-                if rate > 11 { t.harshAccel += 1 }
-                if rate < -13 { t.harshBrake += 1 }
-            }
         }
+        checkHarsh(values, now: now, trip: &t)
         lastTime = now
         lastSpeed = speed
         t.end = now
         current = t
+    }
+
+    /// Hard acceleration or braking, from how fast the speed changes between two speed readings
+    /// (by the time each was read, so a slow reading round doesn't look like a sudden change).
+    /// Each push of the pedal counts once, however many readings it lasts. Limits are in Settings;
+    /// the defaults are 11 km/h in one second speeding up and 13 km/h in one second slowing down.
+    private func checkHarsh(_ values: [String: Reading], now: Date, trip t: inout Trip) {
+        guard let r = values["speed"], let v = r.value, now.timeIntervalSince(r.time) < 5 else { return }
+        guard let prev = harshSpeed else { harshSpeed = (v, r.time); return }
+        guard r.time > prev.at else { return }          // no new speed reading yet
+        harshSpeed = (v, r.time)
+        let dt = r.time.timeIntervalSince(prev.at)
+        guard dt >= 0.4, dt <= 3 else { return }
+        let rate = (v - prev.value) / dt                // km/h per second
+        let d = UserDefaults.standard
+        let accelAt = d.double(forKey: AppSettings.harshAccel) > 0 ? d.double(forKey: AppSettings.harshAccel) : 11
+        let brakeAt = d.double(forKey: AppSettings.harshBrake) > 0 ? d.double(forKey: AppSettings.harshBrake) : 13
+        if rate > accelAt {
+            if !inAccel { inAccel = true; t.harshAccel += 1; onHarsh?(.accel, rate, v) }
+        } else {
+            inAccel = false
+        }
+        if -rate > brakeAt {
+            if !inBrake { inBrake = true; t.harshBrake += 1; onHarsh?(.brake, -rate, v) }
+        } else {
+            inBrake = false
+        }
     }
 
     /// The engine went off (or the app paused): save the trip if it was a real drive.

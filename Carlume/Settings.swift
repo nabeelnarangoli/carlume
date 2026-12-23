@@ -17,6 +17,9 @@ enum AppSettings {
     static let wifiHost = "wifiHost"
     static let wifiPort = "wifiPort"
     static let pauseWhenEngineOff = "pauseWhenEngineOff"
+    static let harshAlerts = "harshAlerts"
+    static let harshAccel = "harshAccelKmhPerSecond"     // speed rise in km/h within one second
+    static let harshBrake = "harshBrakeKmhPerSecond"     // speed drop in km/h within one second
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -32,6 +35,9 @@ enum AppSettings {
             wifiHost: "192.168.0.10",
             wifiPort: 35000,
             pauseWhenEngineOff: true,
+            harshAlerts: true,
+            harshAccel: 11.0,
+            harshBrake: 13.0,
         ])
     }
 }
