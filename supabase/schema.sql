@@ -487,3 +487,39 @@ create policy "uploader or manager reads files" on storage.objects for select to
 create policy "uploader or manager deletes files" on storage.objects for delete to authenticated using (
   bucket_id = 'fleet-files' and ((storage.foldername(name))[2] = auth.uid()::text
   or public.is_fleet_manager(((storage.foldername(name))[1])::uuid)));
+
+-- ---------------------------------------------------------------------------
+-- Driver rules, daily driving limits and more trip events (Dec 23)
+-- ---------------------------------------------------------------------------
+alter table public.fleets add column if not exists speed_limit_kmh integer
+  check (speed_limit_kmh is null or speed_limit_kmh between 30 and 200);
+alter table public.fleets add column if not exists work_start_min integer check (work_start_min is null or work_start_min between 0 and 1439);
+alter table public.fleets add column if not exists work_end_min integer check (work_end_min is null or work_end_min between 0 and 1439);
+alter table public.fleets add column if not exists area_lat double precision check (area_lat is null or area_lat between -90 and 90);
+alter table public.fleets add column if not exists area_lon double precision check (area_lon is null or area_lon between -180 and 180);
+alter table public.fleets add column if not exists area_radius_km real check (area_radius_km is null or area_radius_km between 1 and 2000);
+alter table public.fleets add column if not exists daily_limit_min integer check (daily_limit_min is null or daily_limit_min between 60 and 1440);
+alter table public.fleet_members add column if not exists daily_limit_min integer check (daily_limit_min is null or daily_limit_min between 60 and 1440);
+
+alter table public.trips add column if not exists speeding_s real not null default 0;
+alter table public.trips add column if not exists over_revs integer not null default 0;
+alter table public.trips add column if not exists sharp_turns integer not null default 0;
+
+-- Managers may set a driver's limit, and nothing else on the membership.
+create or replace function public.protect_member_fields() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if public.is_admin() then return new; end if;
+  if new.fleet_id is distinct from old.fleet_id or new.user_id is distinct from old.user_id
+     or new.role is distinct from old.role then
+    raise exception 'Only the daily driving limit can be changed here.';
+  end if;
+  return new;
+end $$;
+revoke execute on function public.protect_member_fields() from public, anon, authenticated;
+drop trigger if exists protect_member_fields on public.fleet_members;
+create trigger protect_member_fields before update on public.fleet_members
+  for each row execute function public.protect_member_fields();
+drop policy if exists "managers update members" on public.fleet_members;
+create policy "managers update members" on public.fleet_members
+  for update using (public.is_fleet_manager(fleet_id)) with check (public.is_fleet_manager(fleet_id));

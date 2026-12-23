@@ -12,6 +12,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     private var interface: CPInterfaceController?
     private var updates: AnyCancellable?
     private var shownAlerts: Set<String> = []
+    private var shownCrash: UUID?
 
     private let liveTemplate = CPInformationTemplate(title: "Live", layout: .twoColumn, items: [], actions: [])
     private let codesTemplate = CPListTemplate(title: "Codes", sections: [])
@@ -61,7 +62,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         liveTemplate.items = liveItems()
         codesTemplate.updateSections([CPListSection(items: codeItems())])
         alertsTemplate.updateSections(alertSections())
-        warnAboutNewUrgentProblems()
+        if !askAboutCrash() { warnAboutNewUrgentProblems() }
     }
 
     private func value(_ key: String) -> Double? { engine.values[key]?.value }
@@ -129,6 +130,38 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         }
         if !recent.isEmpty { sections.append(CPListSection(items: Array(recent), header: "Recent", sectionIndexTitle: nil)) }
         return sections
+    }
+
+    /// After a possible crash: asks on the car's screen too, before family contacts are told.
+    /// Returns true while that question is showing.
+    private func askAboutCrash() -> Bool {
+        guard let interface else { return false }
+        guard let check = engine.crashCheck else {
+            if shownCrash != nil {
+                shownCrash = nil
+                interface.dismissTemplate(animated: true, completion: nil)
+            }
+            return false
+        }
+        guard shownCrash != check.id else { return true }
+        shownCrash = check.id
+        let ok = CPAlertAction(title: "I'm OK", style: .cancel) { [weak self] _ in
+            self?.engine.cancelCrashAlert()
+        }
+        let send = CPAlertAction(title: "Send alert", style: .destructive) { [weak self] _ in
+            self?.engine.sendCrashAlert()
+        }
+        let alert = CPAlertTemplate(titleVariants: ["Urgent! Possible crash. Are you OK? Family contacts get an alert in 30 seconds.",
+                                                    "Urgent! Possible crash. Are you OK?"],
+                                    actions: [ok, send])
+        if interface.presentedTemplate != nil {
+            interface.dismissTemplate(animated: false) { _, _ in
+                interface.presentTemplate(alert, animated: true, completion: nil)
+            }
+        } else {
+            interface.presentTemplate(alert, animated: true, completion: nil)
+        }
+        return true
     }
 
     /// A pop-up on the car's screen once for each new warning, the same ones the phone pops up.

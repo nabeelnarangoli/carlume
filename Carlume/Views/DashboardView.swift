@@ -262,7 +262,7 @@ struct DashboardView: View {
             ZStack {
                 Color.black.opacity(0.35).ignoresSafeArea()
                     .onTapGesture { close(a) }
-                AlertPopupCard(alert: a, more: left,
+                AlertPopupCard(alert: a, more: left, action: AlertActions.action(for: a),
                                close: { close(a) },
                                closeAll: { closedAlerts.formUnion(alertGroups.map(\.popupKey)) })
                     .padding(24)
@@ -633,6 +633,7 @@ struct DashboardView: View {
 struct AlertPopupCard: View {
     let alert: AlertGroup
     let more: Int
+    var action: AlertActions.Action? = nil
     let close: () -> Void
     let closeAll: () -> Void
 
@@ -655,6 +656,10 @@ struct AlertPopupCard: View {
                 if !alert.advice.isEmpty {
                     Text(alert.advice).font(.subheadline).foregroundStyle(.secondary)
                 }
+                if let action {
+                    Link(destination: action.url) { Label(action.title, systemImage: action.icon) }
+                        .font(.subheadline.bold())
+                }
                 Text("It stays in the Alerts tab after you close it.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
@@ -673,6 +678,66 @@ struct AlertPopupCard: View {
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(alert.level.color, lineWidth: alert.isUrgent ? 3 : 1.5))
         .shadow(radius: 20)
         .frame(maxWidth: 420)
+    }
+}
+
+/// Something to do about an alert, like finding petrol stations when fuel is low.
+enum AlertActions {
+    struct Action {
+        let title: String
+        let icon: String
+        let url: URL
+    }
+
+    static func action(for alert: AlertGroup) -> Action? {
+        guard alert.id == "watch:low_fuel" else { return nil }
+        let word = RegionStore.shared.countryCode == "US" ? "gas station" : "petrol station"
+        var link = "https://maps.apple.com/?q=" + (word.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "petrol")
+        if let l = LocationWatch.shared.recent {
+            link += String(format: "&sll=%.6f,%.6f", l.coordinate.latitude, l.coordinate.longitude)
+        }
+        return URL(string: link).map { Action(title: "Find \(word)s nearby", icon: "fuelpump.fill", url: $0) }
+    }
+}
+
+/// Full screen for 30 seconds after a possible crash: the driver can say they're OK before
+/// family contacts are told.
+/// Shows the crash check over whichever tab is open.
+struct CrashOverlayHost: View {
+    @EnvironmentObject var engine: MonitorEngine
+    var body: some View {
+        if let c = engine.crashCheck { CrashCheckView(check: c) }
+    }
+}
+
+struct CrashCheckView: View {
+    let check: MonitorEngine.CrashCheck
+    @EnvironmentObject var engine: MonitorEngine
+
+    var body: some View {
+        ZStack {
+            Color.red.opacity(0.92).ignoresSafeArea()
+            VStack(spacing: 18) {
+                Image(systemName: "car.side.rear.and.collision.and.car.side.front")
+                    .font(.system(size: 56)).foregroundStyle(.white)
+                    .pulsing(true)
+                Text("URGENT! Possible crash").font(.title.bold()).foregroundStyle(.white)
+                Text("Are you OK? If you don't answer, your family contacts get an alert with your location in")
+                    .multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.9))
+                Text(timerInterval: Date()...max(check.deadline, Date()), countsDown: true)
+                    .font(.system(size: 56, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                Button { engine.cancelCrashAlert() } label: {
+                    Text("I'm OK, don't send").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.red)
+                Button { engine.sendCrashAlert() } label: {
+                    Text("Send the alert now").font(.headline).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered).tint(.white)
+            }
+            .padding(28)
+        }
     }
 }
 

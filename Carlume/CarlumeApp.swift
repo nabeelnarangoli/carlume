@@ -59,6 +59,7 @@ struct ContentView: View {
             CodesView().tabItem { Label("Codes", systemImage: "exclamationmark.triangle") }
             AlertsView().tabItem { Label("Alerts", systemImage: "bell") }
         }
+        .overlay { CrashOverlayHost() }
     }
 }
 

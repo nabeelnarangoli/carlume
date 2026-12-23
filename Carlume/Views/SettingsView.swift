@@ -17,6 +17,21 @@ struct SettingsView: View {
     @AppStorage(AppSettings.harshAlerts) private var harshAlerts = true
     @AppStorage(AppSettings.harshAccel) private var harshAccel = 11.0
     @AppStorage(AppSettings.harshBrake) private var harshBrake = 13.0
+    @AppStorage(AppSettings.speedAlerts) private var speedAlerts = true
+    @AppStorage(AppSettings.speedLimit) private var speedLimit = 120.0
+    @AppStorage(AppSettings.idleAlerts) private var idleAlerts = true
+    @AppStorage(AppSettings.idleMinutes) private var idleMinutes = 5.0
+    @AppStorage(AppSettings.fatigueAlerts) private var fatigueAlerts = true
+    @AppStorage(AppSettings.fatigueMinutes) private var fatigueMinutes = 120.0
+    @AppStorage(AppSettings.dailyLimitOn) private var dailyLimitOn = true
+    @AppStorage(AppSettings.dailyLimitHours) private var dailyLimitHours = 9.0
+    @AppStorage(AppSettings.lowFuelAlerts) private var lowFuelAlerts = true
+    @AppStorage(AppSettings.lowFuelPercent) private var lowFuelPercent = 12.0
+    @AppStorage(AppSettings.revLimit) private var revLimit = 4500.0
+    @AppStorage(AppSettings.corneringAlerts) private var corneringAlerts = true
+    @AppStorage(AppSettings.corneringG) private var corneringG = 0.4
+    @AppStorage(AppSettings.crashDetection) private var crashDetection = true
+    @AppStorage(AppSettings.weeklyReport) private var weeklyReport = true
     @State private var demo = UserDefaults.standard.bool(forKey: AppSettings.demoMode)
     @State private var showPicker = false
     @State private var showVehicle = false
@@ -24,6 +39,30 @@ struct SettingsView: View {
     @State private var useWiFi = UserDefaults.standard.string(forKey: AppSettings.readerType) == "wifi"
     @AppStorage(AppSettings.wifiHost) private var wifiHost = "192.168.0.10"
     @AppStorage(AppSettings.wifiPort) private var wifiPort = 35000
+
+    private func kmh(_ v: Double) -> String {
+        let s = Units.shown(v, unit: "km/h")
+        return "\(Int(s.value.rounded())) \(s.unit)"
+    }
+
+    private var speedFooter: String {
+        if let fleet = FleetRules.current?.speedLimit {
+            return "Your fleet manager set \(kmh(fleet)) for this vehicle. The lower of the two limits applies, and the fleet's alert can't be switched off."
+        }
+        return "Warns after 3 seconds over the limit, and marks it Urgent at 20 over. Time over the limit lowers the trip score."
+    }
+
+    private var dailyFooter: String {
+        let today = DriveLimits.hoursText(DrivingWatch.todayMinutes())
+        if let fleet = FleetRules.current?.dailyLimitMin {
+            return "Driven today: \(today). Your fleet manager set \(DriveLimits.hoursText(Double(fleet))) a day, which applies instead of this setting. You get a heads-up 30 minutes before it and an urgent alert once it's passed."
+        }
+        return "Driven today: \(today), counting the time the engine runs. You get a heads-up 30 minutes before the limit and an urgent alert once it's passed. Check the rules that apply where you drive."
+    }
+
+    private var crashFooter: String {
+        "A sudden stop from 30 km/h or more, harder than braking alone can do, shows a 30-second countdown. If you don't tap I'm OK, your family contacts get an alert with your location. It needs Family alerts set up and location allowed for Carlume. It can't detect every crash and isn't an emergency service: in an emergency, call \(RegionStore.shared.country.emergency)."
+    }
 
     /// A speed change in one second, shown in the region's unit.
     private func perSecond(_ kmh: Double) -> String {
@@ -132,6 +171,38 @@ struct SettingsView: View {
                 Section(header: Text("Engine off"),
                         footer: Text("After a minute with the engine off (RPM 0 and the battery not charging), the app stops asking the car for data so its computers can sleep and the battery isn't drained. It then only reads the voltage at the OBD socket every 30 seconds, which the reader measures itself without waking the car, and starts reading again when the engine starts. It also warns you if the battery drops below 12.0 V while parked.")) {
                     Toggle("Pause when the engine is off", isOn: $pauseWhenEngineOff)
+                }
+
+                Section(header: Text("Speed"), footer: Text(speedFooter)) {
+                    Toggle("Speeding alert", isOn: $speedAlerts)
+                    Stepper("Limit: \(kmh(speedLimit))", value: $speedLimit, in: 40...200, step: 5)
+                }
+
+                Section(header: Text("Driving time"), footer: Text(dailyFooter)) {
+                    Toggle("Daily driving limit", isOn: $dailyLimitOn)
+                    Stepper("Limit: \(DriveLimits.hoursText(dailyLimitHours * 60)) a day", value: $dailyLimitHours, in: 1...16, step: 0.5)
+                    Toggle("Break reminder", isOn: $fatigueAlerts)
+                    Stepper("After \(DriveLimits.hoursText(fatigueMinutes)) without a break", value: $fatigueMinutes, in: 30...300, step: 15)
+                }
+
+                Section(header: Text("Idling, fuel and engine"),
+                        footer: Text("Low fuel shows a button to find the nearest petrol stations in Maps. Over-revving and sharp corners lower the trip score.")) {
+                    Toggle("Idling alert", isOn: $idleAlerts)
+                    Stepper("After \(Int(idleMinutes)) min standing with the engine on", value: $idleMinutes, in: 1...30)
+                    Toggle("Low fuel alert", isOn: $lowFuelAlerts)
+                    Stepper("Below \(Int(lowFuelPercent))%", value: $lowFuelPercent, in: 5...30)
+                    Stepper("Over-revving above \(Int(revLimit)) rpm", value: $revLimit, in: 3000...6500, step: 250)
+                    Toggle("Sharp corner alert", isOn: $corneringAlerts)
+                    Stepper(String(format: "Sharp corner above %.2f g", corneringG), value: $corneringG, in: 0.2...0.8, step: 0.05)
+                }
+
+                Section(header: Text("Crash detection"), footer: Text(crashFooter)) {
+                    Toggle("Detect possible crashes", isOn: $crashDetection)
+                }
+
+                Section(header: Text("Weekly report"),
+                        footer: Text("A summary of your week's driving every Sunday at 6 PM: score, harsh starts and stops, speeding and fuel cost. The full report is under Trips on the Live screen.")) {
+                    Toggle("Weekly report notification", isOn: $weeklyReport)
                 }
 
                 Section(header: Text("Harsh driving"),

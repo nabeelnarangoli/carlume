@@ -30,6 +30,7 @@ final class FleetStore: ObservableObject {
     func load(_ f: Fleet?) async {
         guard let f else { return }
         fleet = f
+        WeeklyReport.scheduleFleetReminder(fleetName: f.name)
         loading = true
         defer { loading = false }
         do {
@@ -422,7 +423,15 @@ struct ManageFleetView: View {
             } footer: {
                 Text("Drivers you add above are linked to their vehicle for you. A driver with their own account can join with the vehicle's code instead. Swipe a vehicle for a new code (the old one stops working) or to remove it.")
             }
+            Section("Rules for drivers") {
+                NavigationLink { DriverRulesView(store: store) } label: {
+                    Label("Speed, hours, area and driving time", systemImage: "list.bullet.rectangle.portrait")
+                }
+            }
             Section("Reports") {
+                NavigationLink { FleetWeeklyReportView(store: store) } label: {
+                    Label("Weekly report card", systemImage: "chart.bar.doc.horizontal")
+                }
                 NavigationLink { AttendanceView(store: store) } label: {
                     Label("Driver attendance", systemImage: "calendar.badge.clock")
                 }
@@ -609,6 +618,9 @@ struct DriverDetailView: View {
     @State private var working = false
     @State private var message: String?
     @State private var confirmRemove = false
+    @State private var ownLimit = false
+    @State private var limitHours = 9.0
+    @State private var limitLoaded = false
 
     var body: some View {
         NavigationStack {
@@ -643,6 +655,18 @@ struct DriverDetailView: View {
                     Text("The old password stops working straight away.")
                 }
                 Section {
+                    Toggle("Own daily driving limit", isOn: $ownLimit)
+                    if ownLimit {
+                        Stepper("\(DriveLimits.hoursText(limitHours * 60)) a day", value: $limitHours, in: 1...16, step: 0.5)
+                    }
+                    Button("Save driving limit") { Task { await saveLimit() } }
+                        .disabled(!limitLoaded)
+                } header: {
+                    Text("Daily driving limit")
+                } footer: {
+                    Text(limitFooter)
+                }
+                Section {
                     Button("Remove from the fleet", role: .destructive) { confirmRemove = true }
                 }
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
@@ -652,6 +676,7 @@ struct DriverDetailView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onAppear { vehicleID = person.vehicleID }
+            .task { await loadLimit() }
             .confirmationDialog("Remove \(person.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
                 Button("Remove driver", role: .destructive) {
                     Task { if await call(["action": "remove"], done: "Removed.") { dismiss() } }
@@ -659,6 +684,43 @@ struct DriverDetailView: View {
             } message: {
                 Text("Their phone stops reporting for your vehicles. A login you made for them stops working.")
             }
+        }
+    }
+
+    private struct MemberLimit: Decodable { let daily_limit_min: Int? }
+
+    private var limitFooter: String {
+        let fleetPart: String
+        if let m = store.fleet?.daily_limit_min {
+            fleetPart = "Without their own limit, the fleet's \(DriveLimits.hoursText(Double(m))) applies (Manage > Rules for drivers)."
+        } else {
+            fleetPart = "The fleet has no daily limit set (Manage > Rules for drivers)."
+        }
+        return fleetPart + " They get a heads-up 30 minutes before the limit, and you get an urgent alert if they pass it."
+    }
+
+    @MainActor
+    private func loadLimit() async {
+        guard let f = store.fleet else { return }
+        if let m = try? await Backend.select("fleet_members?select=daily_limit_min&fleet_id=eq.\(f.id)&user_id=eq.\(person.id)",
+                                             as: MemberLimit.self).first {
+            ownLimit = m.daily_limit_min != nil
+            limitHours = Double(m.daily_limit_min ?? f.daily_limit_min ?? 540) / 60
+        }
+        limitLoaded = true
+    }
+
+    @MainActor
+    private func saveLimit() async {
+        guard let f = store.fleet else { return }
+        working = true
+        defer { working = false }
+        do {
+            try await Backend.update("fleet_members?fleet_id=eq.\(f.id)&user_id=eq.\(person.id)",
+                                     ["daily_limit_min": ownLimit ? Int((limitHours * 60).rounded()) as Any : NSNull() as Any])
+            message = "Driving limit saved. Their phone picks it up the next time Carlume opens."
+        } catch {
+            message = error.localizedDescription
         }
     }
 

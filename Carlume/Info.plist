@@ -5,7 +5,10 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>location</string>
 	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Carlume uses your location while you drive to send it with a crash alert to your family contacts, to find petrol stations when fuel is low, and to check a fleet's area. It stays on your phone otherwise.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

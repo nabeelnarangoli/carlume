@@ -80,6 +80,20 @@ struct DataView: View {
                 }
             }
         }
+        // Tyre pressure isn't part of standard OBD-II. A car that sends it under one of these
+        // names shows it; most cars, the 2019 Acadia included, keep it to their own dashboard.
+        let tyres = engine.values.filter { $0.key.hasPrefix("tyre_") }.sorted { $0.key < $1.key }
+        Section(header: Label("Tyres", systemImage: "circle.circle")) {
+            if tyres.isEmpty {
+                LabeledContent("Tyre pressure", value: "Not shared by this car")
+                Text("Most cars don't send tyre pressures over the OBD reader, so watch the car's own tyre warning light and check them at the petrol station.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(tyres, id: \.key) { item in
+                    LabeledContent(item.value.name, value: item.value.value.map { String(format: "%.0f %@", $0, item.value.unit) } ?? "–")
+                }
+            }
+        }
         if let n = engine.values["dtc_count"]?.value {
             Section(header: Label("Fault codes", systemImage: "engine.combustion")) {
                 LabeledContent("Check engine light", value: engine.milOn == true ? "ON" : "off")

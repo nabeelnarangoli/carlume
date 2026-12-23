@@ -20,6 +20,21 @@ enum AppSettings {
     static let harshAlerts = "harshAlerts"
     static let harshAccel = "harshAccelKmhPerSecond"     // speed rise in km/h within one second
     static let harshBrake = "harshBrakeKmhPerSecond"     // speed drop in km/h within one second
+    static let speedAlerts = "speedAlerts"
+    static let speedLimit = "speedLimitKmh"
+    static let idleAlerts = "idleAlerts"
+    static let idleMinutes = "idleMinutes"
+    static let fatigueAlerts = "fatigueAlerts"
+    static let fatigueMinutes = "fatigueMinutes"
+    static let dailyLimitOn = "dailyLimitOn"
+    static let dailyLimitHours = "dailyLimitHours"
+    static let lowFuelAlerts = "lowFuelAlerts"
+    static let lowFuelPercent = "lowFuelPercent"
+    static let revLimit = "revLimit"
+    static let corneringAlerts = "corneringAlerts"
+    static let corneringG = "corneringG"
+    static let crashDetection = "crashDetection"
+    static let weeklyReport = "weeklyReport"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -38,6 +53,21 @@ enum AppSettings {
             harshAlerts: true,
             harshAccel: 11.0,
             harshBrake: 13.0,
+            speedAlerts: true,
+            speedLimit: 120.0,
+            idleAlerts: true,
+            idleMinutes: 5.0,
+            fatigueAlerts: true,
+            fatigueMinutes: 120.0,
+            dailyLimitOn: true,
+            dailyLimitHours: 9.0,
+            lowFuelAlerts: true,
+            lowFuelPercent: 12.0,
+            revLimit: 4500.0,
+            corneringAlerts: true,
+            corneringG: 0.4,
+            crashDetection: true,
+            weeklyReport: true,
         ])
     }
 }

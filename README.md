@@ -355,3 +355,17 @@ Carlume shows three tabs on the car's screen: **Live** (status, coolant, battery
 - Code: `Carlume/CarPlaySceneDelegate.swift`, scene setup in `Carlume/Info.plist`.
 - **Simulator:** the iOS Simulator build signs with `CarPlaySimulator.entitlements`. Run the app in an iPhone simulator, then choose I/O > External Displays > CarPlay.
 - **Real car:** Apple has to grant the CarPlay driving task entitlement first (request it at developer.apple.com/contact/carplay with a paid Apple Developer account). Once granted, set `CODE_SIGN_ENTITLEMENTS` for all builds to a file with `com.apple.developer.carplay-driving-task` and make sure the provisioning profile includes it.
+
+## Driver safety and fleet rules
+
+All of these only read from the car. Limits are in Settings on the Live screen (gear button); a fleet manager sets fleet rules in Manage > Rules for drivers.
+
+- **Speeding** (`DrivingWatch.swift`): after 3 s over the limit; Urgent at 20 over. A fleet speed limit applies when lower than the driver's own.
+- **Harsh acceleration and braking**, **over-revving** (`Trips.swift`): from speed change per second and RPM; counted in the trip score.
+- **Sharp corners** (`CorneringWatch`): sideways force = speed × the phone's turning rate, held for about 0.7 s.
+- **Possible crash**: a stop from 30 km/h or more at about 40 km/h per second shows a 30-second countdown, then sends the family alert (ntfy) with the phone's location.
+- **Long idling**, **break reminder**, **daily driving limit** (heads-up 30 min before, Urgent once passed; a fleet or per-driver limit applies instead of the phone's own).
+- **Low fuel** with a button to find petrol stations in Apple Maps.
+- **After-hours use** and **outside the fleet's area** (phone GPS) for fleet vehicles.
+- **Weekly report card**: Trips > Weekly report card on the phone, Manage > Weekly report card for managers, plus a Sunday 6 PM notification.
+- **Tyre pressure**: All data shows it only if the car sends it; standard OBD-II doesn't, so most cars show "Not shared by this car".

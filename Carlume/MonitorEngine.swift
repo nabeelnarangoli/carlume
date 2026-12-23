@@ -99,7 +99,14 @@ final class MonitorEngine: ObservableObject {
         guard !started, remote == nil else { return }
         started = true
         notifier.requestPermission()
-        trips.onHarsh = { [weak self] kind, rate, _ in self?.harshEvent(kind, rate: rate) }
+        trips.onEvent = { [weak self] kind, value in self?.drivingEvent(kind, value: value) }
+        CorneringWatch.shared.onSharpTurn = { [weak self] g in
+            guard let self else { return }
+            self.trips.countSharpTurn()
+            self.momentAlert(key: "drive:sharp_turn",
+                             message: String(format: "Sharp corner: %.1f g sideways", g),
+                             advice: "Slow down before the corner, not in it. Each sharp corner lowers the trip score.")
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkServiceNow() }
         ble.onReady = { [weak self] in
             guard let self, !self.demoMode, !self.usesWiFi else { return }
@@ -208,6 +215,8 @@ final class MonitorEngine: ObservableObject {
             raise(kind: "connection", message: "Reader disconnected: \(reason)", level: .info, advice: "")
         }
         health.resetDrive()
+        LocationWatch.shared.setDriving(false)
+        CorneringWatch.shared.setDriving(false)
         enginePaused = false
         engineOffSince = nil
         probeToken += 1
@@ -446,7 +455,10 @@ final class MonitorEngine: ObservableObject {
         pausedAt = Date()
         learner.endDrive(learn: !demoMode)
         trips.finish(at: engineOffSince ?? Date())
+        LocationWatch.shared.setDriving(false)
+        CorneringWatch.shared.setDriving(false)
         sync(prefix: "learn:", found: [:])
+        sync(prefix: "watch:", found: [:])
         engineOffSince = nil
         pausedBaseline = values["battery_v"]?.value
         probeFails = 0
@@ -701,6 +713,12 @@ final class MonitorEngine: ObservableObject {
             }
         }
         sync(prefix: "limit:", found: limits)
+
+        // Speeding, idling, long drives, daily limit, low fuel, fleet hours and area.
+        // Only fresh readings count, so old values from before a pause don't look like driving.
+        let now = Date()
+        let fresh = values.filter { now.timeIntervalSince($0.value.time) < 10 }.compactMapValues { $0.value }
+        sync(prefix: "watch:", found: drivingWatch.update(fresh, now: now, demo: demoMode))
     }
 
     /// New problems raise an alert + notification; finished ones are logged.
@@ -722,11 +740,13 @@ final class MonitorEngine: ObservableObject {
         alerts.insert(AlertItem(time: Date(), level: level, message: message, advice: advice, demo: demoMode), at: 0)
         if alerts.count > 100 { alerts.removeLast(alerts.count - 100) }
         log.event(kind, advice.isEmpty ? message : "\(message) | \(advice)")
-        if !demoMode, level != .info, !["service", "battery:", "connection", "parked:"].contains(where: { kind.hasPrefix($0) }) {
+        if !demoMode, level != .info, !["service", "battery:", "connection", "parked:", "watch:"].contains(where: { kind.hasPrefix($0) }) {
             blackBox.trigger(kind)
         }
         if !demoMode { FleetSync.shared.sendAlert(level: level, message: message, advice: advice) }
-        if !demoMode { FamilyAlerts.shared.send(title: "\(notificationName): \(level == .danger ? "urgent" : "warning")",
+        // Driving habits and the crash check don't go to family contacts this way.
+        let toFamily = !["watch:", "drive:", "crash"].contains(where: { kind.hasPrefix($0) })
+        if !demoMode && toFamily { FamilyAlerts.shared.send(title: "\(notificationName): \(level == .danger ? "urgent" : "warning")",
                                                 body: advice.isEmpty ? message : "\(message)\n\nWhat to do: \(advice)", level: level) }
         let car = notificationName
         let title = level == .danger ? "\(car): urgent" : (level == .warning ? "\(car): warning" : car)
@@ -757,28 +777,98 @@ final class MonitorEngine: ObservableObject {
     private var lastHoursTime: Date?
     private var pendingHours = 0.0
     let trips = TripTracker()
-    private var harshTokens: [String: Int] = [:]
+    private var momentTokens: [String: Int] = [:]
+    private let drivingWatch = DrivingWatch()
 
-    /// Hard acceleration or braking: an alert (the pop-up, the Alerts tab, the manager) that
-    /// stays active for a minute. It's already counted in the trip score by the trip tracker.
-    private func harshEvent(_ kind: TripTracker.Harsh, rate: Double) {
-        guard UserDefaults.standard.bool(forKey: AppSettings.harshAlerts) else { return }
-        let key = kind == .accel ? "drive:harsh_accel" : "drive:harsh_brake"
-        let change = Units.shown(rate, unit: "km/h")
-        let amount = "\(Int(change.value.rounded())) \(change.unit) in one second"
-        let message = kind == .accel ? "Harsh acceleration: speed rose \(amount)"
-                                     : "Harsh braking: speed fell \(amount)"
-        let advice = kind == .accel
-            ? "Speed up more gently. It saves fuel, and each harsh start lowers the trip score."
-            : "Leave more distance and brake earlier. Hard braking wears brakes and tyres, and each one lowers the trip score."
+    /// Hard acceleration, hard braking, over-revving and a possible crash, from the trip tracker.
+    /// Each is already counted in the trip score there.
+    private func drivingEvent(_ kind: TripTracker.Event, value: Double) {
+        switch kind {
+        case .crash:
+            crashDetected(speed: value)
+        case .overRev:
+            momentAlert(key: "drive:over_rev",
+                        message: "Over-revving: \(Int(value.rounded())) rpm",
+                        advice: "Change up earlier or ease off. High revs wear the engine, and each time lowers the trip score.")
+        case .accel, .brake:
+            guard UserDefaults.standard.bool(forKey: AppSettings.harshAlerts) else { return }
+            let change = Units.shown(value, unit: "km/h")
+            let amount = "\(Int(change.value.rounded())) \(change.unit) in one second"
+            if kind == .accel {
+                momentAlert(key: "drive:harsh_accel", message: "Harsh acceleration: speed rose \(amount)",
+                            advice: "Speed up more gently. It saves fuel, and each harsh start lowers the trip score.")
+            } else {
+                momentAlert(key: "drive:harsh_brake", message: "Harsh braking: speed fell \(amount)",
+                            advice: "Leave more distance and brake earlier. Hard braking wears brakes and tyres, and each one lowers the trip score.")
+            }
+        }
+    }
+
+    /// A warning for something that just happened: it pops up, goes into Alerts (and to the
+    /// fleet manager), and stays active for a minute.
+    private func momentAlert(key: String, message: String, advice: String) {
         raise(kind: key, message: message, level: .warning, advice: advice)
         active[key] = Finding(level: .warning, message: message, advice: advice)
-        let token = (harshTokens[key] ?? 0) + 1
-        harshTokens[key] = token
+        let token = (momentTokens[key] ?? 0) + 1
+        momentTokens[key] = token
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
-            guard let self, self.harshTokens[key] == token else { return }
+            guard let self, self.momentTokens[key] == token else { return }
             self.active[key] = nil
         }
+    }
+
+    // MARK: - Possible crash
+
+    struct CrashCheck: Identifiable, Equatable {
+        let id = UUID()
+        let deadline: Date
+        let speed: Double
+    }
+
+    /// Set for 30 seconds after a possible crash, while the driver can say they're OK.
+    @Published private(set) var crashCheck: CrashCheck?
+
+    private func crashDetected(speed: Double) {
+        guard UserDefaults.standard.bool(forKey: AppSettings.crashDetection), crashCheck == nil, !demoMode else { return }
+        let check = CrashCheck(deadline: Date().addingTimeInterval(30), speed: speed)
+        crashCheck = check
+        blackBox.trigger("crash")
+        notifier.notify(key: "crash", title: "\(notificationName): possible crash",
+                        body: "Are you OK? Open Carlume to cancel. Your family contacts get an alert in 30 seconds.",
+                        level: .danger, force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.crashCheck?.id == check.id else { return }
+            self.sendCrashAlert()
+        }
+    }
+
+    /// The driver tapped "I'm OK".
+    func cancelCrashAlert() {
+        guard crashCheck != nil else { return }
+        crashCheck = nil
+        alerts.insert(AlertItem(time: Date(), level: .info,
+                                message: "Possible crash: you said you're OK, so no one was told.", advice: ""), at: 0)
+    }
+
+    /// Time's up, or the driver tapped "Send now".
+    func sendCrashAlert() {
+        guard let check = crashCheck else { return }
+        crashCheck = nil
+        let speed = Units.shown(check.speed, unit: "km/h")
+        let speedText = "\(Int(speed.value.rounded())) \(speed.unit)"
+        let when = Date().formatted(date: .omitted, time: .shortened)
+        var body = "Carlume saw a sudden stop from \(speedText) at \(when). Please call to check."
+        if let l = LocationWatch.shared.recent {
+            body += "\nLocation: \(LocationWatch.shared.mapsLink(l))"
+        } else {
+            body += "\nLocation: not available."
+        }
+        let family = FamilyAlerts.shared
+        let told = family.enabled
+        family.send(title: "\(notificationName): possible crash", body: body, level: .danger)
+        raise(kind: "crash", message: "Possible crash: sudden stop from \(speedText)", level: .danger,
+              advice: told ? "Your family contacts were sent an alert with the location."
+                           : "Family alerts are off, so no one was told. Set them up in Settings > Family alerts.")
     }
 
     /// Keeps the saved odometer current. If the car reports its odometer (PID A6, on
@@ -789,6 +879,10 @@ final class MonitorEngine: ObservableObject {
         let store = VehicleStore.shared
         let now = Date()
         trips.update(values, now: now)
+        let driving = trips.current != nil
+        LocationWatch.shared.setDriving(driving)
+        CorneringWatch.shared.setDriving(driving)
+        CorneringWatch.shared.speedKmh = values["speed"].flatMap { now.timeIntervalSince($0.time) < 5 ? $0.value : nil } ?? 0
         // Engine hours, counted while the engine runs and the app is connected.
         if let r = values["rpm"], let rpm = r.value, rpm > 400, now.timeIntervalSince(r.time) < 5 {
             if let last = lastHoursTime { pendingHours += min(now.timeIntervalSince(last), 5) / 3600 }

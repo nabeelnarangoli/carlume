@@ -15,6 +15,14 @@ struct Fleet: Codable, Identifiable {
     var country: String
     var plan: String?
     var vehicle_limit: Int?
+    // Rules for the fleet's drivers, set by the manager. Nil = no rule.
+    var speed_limit_kmh: Int?
+    var work_start_min: Int?
+    var work_end_min: Int?
+    var area_lat: Double?
+    var area_lon: Double?
+    var area_radius_km: Double?
+    var daily_limit_min: Int?
 }
 
 struct Membership: Codable {
@@ -95,6 +103,9 @@ struct TripRowData: Codable, Identifiable {
     let litres: Double?
     let cost: Double?
     let currency: String?
+    var speeding_s: Double?
+    var over_revs: Int?
+    var sharp_turns: Int?
 }
 
 struct FleetAlert: Codable, Identifiable {
@@ -141,7 +152,7 @@ final class Account: ObservableObject {
 
     /// Only the fleets this person manages (an admin can read every fleet, but the app shows their own).
     private static func myFleetsPath(_ uid: String) -> String {
-        "fleets?select=id,name,country,plan,vehicle_limit,fleet_members!inner(user_id,role)"
+        "fleets?select=id,name,country,plan,vehicle_limit,speed_limit_kmh,work_start_min,work_end_min,area_lat,area_lon,area_radius_km,daily_limit_min,fleet_members!inner(user_id,role)"
             + "&fleet_members.user_id=eq.\(uid)&fleet_members.role=eq.manager&order=created_at"
     }
 
@@ -223,13 +234,30 @@ final class Account: ObservableObject {
             if let v = myVehicle {
                 FleetSync.shared.attach(vehicleID: v.id)
                 await ShiftStore.shared.loadFleetList(fleetID: v.fleet_id)
+                await loadRules(fleetID: v.fleet_id, uid: uid)
             } else {
                 FleetSync.shared.detach()
+                FleetRules.clear()
             }
         } catch {
             message = error.localizedDescription
             if Backend.session == nil { mode = .signedOut }
         }
+    }
+
+    /// The fleet's rules for this driver: speed limit, working hours, area and daily driving limit.
+    @MainActor
+    private func loadRules(fleetID: String, uid: String) async {
+        struct MemberLimit: Decodable { let daily_limit_min: Int? }
+        let fleet = try? await Backend.select("fleets?select=id,name,country,speed_limit_kmh,work_start_min,work_end_min,area_lat,area_lon,area_radius_km,daily_limit_min&id=eq.\(fleetID)",
+                                              as: Fleet.self).first
+        let mine = try? await Backend.select("fleet_members?select=daily_limit_min&fleet_id=eq.\(fleetID)&user_id=eq.\(uid)",
+                                             as: MemberLimit.self).first
+        guard let fleet else { return }       // keep the last rules if the server can't be reached
+        FleetRules(speedLimit: fleet.speed_limit_kmh.map(Double.init),
+                   workStartMin: fleet.work_start_min, workEndMin: fleet.work_end_min,
+                   areaLat: fleet.area_lat, areaLon: fleet.area_lon, areaRadiusKm: fleet.area_radius_km,
+                   dailyLimitMin: mine?.daily_limit_min ?? fleet.daily_limit_min).save()
     }
 
     /// A manager can use this phone in a vehicle too, and switch back.
@@ -368,10 +396,12 @@ final class FleetSync {
             let id: String; let vehicle_id: String; let driver_id: String; let started_at: Date; let ended_at: Date
             let km: Double; let minutes: Double; let score: Int; let idle_pct: Double; let harsh_accel: Int
             let harsh_brake: Int; let litres: Double?; let cost: Double?; let currency: String?
+            let speeding_s: Double; let over_revs: Int; let sharp_turns: Int
         }
         let row = Row(id: t.id.uuidString, vehicle_id: vid, driver_id: uid, started_at: t.start, ended_at: t.end,
                       km: t.km, minutes: t.minutes, score: t.score, idle_pct: t.idlePercent, harsh_accel: t.harshAccel,
-                      harsh_brake: t.harshBrake, litres: t.litres, cost: t.cost, currency: t.currency)
+                      harsh_brake: t.harshBrake, litres: t.litres, cost: t.cost, currency: t.currency,
+                      speeding_s: t.speedingSeconds ?? 0, over_revs: t.overRevs ?? 0, sharp_turns: t.sharpTurns ?? 0)
         Task { try? await Backend.upsert("trips", [row], onConflict: "id") }
     }
 }

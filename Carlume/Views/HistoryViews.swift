@@ -117,6 +117,9 @@ private struct TripsList: View {
         List {
             if !week.isEmpty {
                 Section("Last 7 days") {
+                    NavigationLink { WeeklyReportView(tracker: tracker) } label: {
+                        Label("Weekly report card", systemImage: "chart.bar.doc.horizontal")
+                    }
                     LabeledContent("Trips", value: "\(week.count)")
                     LabeledContent("Distance", value: Units.distText(week.reduce(0) { $0 + $1.km }))
                     LabeledContent("Average score", value: "\(week.reduce(0) { $0 + $1.score } / week.count)")

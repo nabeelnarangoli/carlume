@@ -13,6 +13,10 @@ struct Trip: Codable, Identifiable, Equatable {
     var litres: Double?               // from the fuel rate or the air flow; nil if the car reports neither
     var costPerLitre: Double?         // fuel price when the trip was saved, in the local currency
     var currency: String?
+    // Added later, so older saved trips have none of these.
+    var speedingSeconds: Double?      // time above the speed limit
+    var overRevs: Int?                // times the engine went above the RPM limit
+    var sharpTurns: Int?              // corners taken hard, from the phone's motion sensor
 
     var minutes: Double { end.timeIntervalSince(start) / 60 }
     var idlePercent: Double { minutes > 0 ? idleSeconds / (minutes * 60) * 100 : 0 }
@@ -29,6 +33,9 @@ struct Trip: Codable, Identifiable, Equatable {
         s -= Double(harshBrake) * 4
         s -= max(0, idlePercent - 15) / 2
         s -= highRevSeconds / 30
+        s -= Double(overRevs ?? 0) * 2
+        s -= Double(sharpTurns ?? 0) * 3
+        s -= (speedingSeconds ?? 0) / 30
         return Int(max(0, min(100, s)).rounded())
     }
 
@@ -61,13 +68,20 @@ final class TripTracker: ObservableObject {
     private var lastSpeed: Double?
     private var stoppedSince: Date?
 
-    enum Harsh { case accel, brake }
-    /// Called once for each hard acceleration or hard braking: how fast the speed changed
-    /// (km/h per second) and the speed now.
-    var onHarsh: ((Harsh, Double, Double) -> Void)?
+    enum Event { case accel, brake, overRev, crash }
+    /// Called once for each driving event. The value is km/h per second for accel and brake,
+    /// the RPM for overRev, and the speed just before the stop for crash.
+    var onEvent: ((Event, Double) -> Void)?
     private var harshSpeed: (value: Double, at: Date)?
     private var inAccel = false
     private var inBrake = false
+    private var inRev = false
+
+    /// A sharp corner, seen by the phone's motion sensor while this trip runs.
+    func countSharpTurn() {
+        guard current != nil else { return }
+        current?.sharpTurns = (current?.sharpTurns ?? 0) + 1
+    }
 
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.key),
@@ -100,6 +114,7 @@ final class TripTracker: ObservableObject {
                 harshSpeed = nil
                 inAccel = false
                 inBrake = false
+                inRev = false
             }
         } else if current != nil {
             if stoppedSince == nil { stoppedSince = now }
@@ -113,6 +128,7 @@ final class TripTracker: ObservableObject {
             t.km += speed * dt / 3600
             if speed < 3 { t.idleSeconds += dt }
             if (rpm ?? 0) > 4000 { t.highRevSeconds += dt }
+            if speed > DriveLimits.speedLimit { t.speedingSeconds = (t.speedingSeconds ?? 0) + dt }
             // Fuel: the car's own fuel rate if it reports one, else from the air flow.
             if let rate = fresh("fuel_rate") {
                 t.litres = (t.litres ?? 0) + rate * dt / 3600
@@ -123,6 +139,13 @@ final class TripTracker: ObservableObject {
             }
         }
         checkHarsh(values, now: now, trip: &t)
+        if let r = rpm {
+            if r > DriveLimits.revLimit {
+                if !inRev { inRev = true; t.overRevs = (t.overRevs ?? 0) + 1; onEvent?(.overRev, r) }
+            } else if r < DriveLimits.revLimit - 300 {
+                inRev = false
+            }
+        }
         lastTime = now
         lastSpeed = speed
         t.end = now
@@ -145,15 +168,19 @@ final class TripTracker: ObservableObject {
         let accelAt = d.double(forKey: AppSettings.harshAccel) > 0 ? d.double(forKey: AppSettings.harshAccel) : 11
         let brakeAt = d.double(forKey: AppSettings.harshBrake) > 0 ? d.double(forKey: AppSettings.harshBrake) : 13
         if rate > accelAt {
-            if !inAccel { inAccel = true; t.harshAccel += 1; onHarsh?(.accel, rate, v) }
+            if !inAccel { inAccel = true; t.harshAccel += 1; onEvent?(.accel, rate) }
         } else {
             inAccel = false
         }
         if -rate > brakeAt {
-            if !inBrake { inBrake = true; t.harshBrake += 1; onHarsh?(.brake, -rate, v) }
+            if !inBrake { inBrake = true; t.harshBrake += 1; onEvent?(.brake, -rate) }
         } else {
             inBrake = false
         }
+        // A stop from 30 km/h or more to almost nothing, harder than braking alone can do
+        // (about 40 km/h in one second, over 1 g), looks like a crash. The app then asks the
+        // driver before telling anyone.
+        if prev.value >= 30, v <= 5, -rate >= 40 { onEvent?(.crash, prev.value) }
     }
 
     /// The engine went off (or the app paused): save the trip if it was a real drive.
@@ -168,6 +195,7 @@ final class TripTracker: ObservableObject {
         trips.append(t)
         if trips.count > 200 { trips.removeFirst(trips.count - 200) }
         save()
+        WeeklyReport.scheduleReminder(trips: trips)
     }
 
     func forget() {
