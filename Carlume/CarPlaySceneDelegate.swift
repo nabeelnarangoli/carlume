@@ -3,7 +3,7 @@ import Combine
 import UIKit
 
 /// Carlume on the car's screen through CarPlay: three tabs with the key readings, the fault codes
-/// and the latest warnings, plus a pop-up when something urgent starts. It only shows what the
+/// and the latest warnings, plus a pop-up for each new warning. It only shows what the
 /// phone already reads; nothing here sends anything to the car.
 ///
 /// Uses Apple's "driving task" CarPlay category, which needs the CarPlay driving task entitlement
@@ -11,7 +11,7 @@ import UIKit
 final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     private var interface: CPInterfaceController?
     private var updates: AnyCancellable?
-    private var shownUrgent: Set<String> = []
+    private var shownAlerts: Set<String> = []
 
     private let liveTemplate = CPInformationTemplate(title: "Live", layout: .twoColumn, items: [], actions: [])
     private let codesTemplate = CPListTemplate(title: "Codes", sections: [])
@@ -45,7 +45,6 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             .sink { [weak self] _ in
                 DispatchQueue.main.async { self?.refresh() }
             }
-        shownUrgent = Set(engine.active.filter { $0.value.level == .danger }.keys)
         refresh()
     }
 
@@ -118,30 +117,38 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     private func alertSections() -> [CPListSection] {
         var sections: [CPListSection] = []
-        let now = engine.active.values
-            .filter { $0.level != .info }
-            .sorted { ($0.level == .danger ? 0 : 1) < ($1.level == .danger ? 0 : 1) }
-            .map { CPListItem(text: $0.message, detailText: $0.advice.isEmpty ? nil : $0.advice) }
+        let now = AlertGroup.from(engine.active).map { g in
+            CPListItem(text: (g.isUrgent ? "Urgent! " : "") + g.title,
+                       detailText: [g.detail?.replacingOccurrences(of: "\n", with: " · "), g.advice.isEmpty ? nil : g.advice]
+                        .compactMap { $0 }.joined(separator: " · "))
+        }
         if !now.isEmpty { sections.append(CPListSection(items: now, header: "Right now", sectionIndexTitle: nil)) }
         let recent = engine.alerts.prefix(12).map { a in
-            CPListItem(text: a.message, detailText: a.time.formatted(date: .omitted, time: .shortened))
+            CPListItem(text: (a.level == .danger ? "Urgent! " : "") + a.message,
+                       detailText: a.time.formatted(date: .omitted, time: .shortened))
         }
         if !recent.isEmpty { sections.append(CPListSection(items: Array(recent), header: "Recent", sectionIndexTitle: nil)) }
         return sections
     }
 
-    /// A short pop-up on the car's screen when an urgent warning starts, such as an overheating engine.
+    /// A pop-up on the car's screen once for each new warning, the same ones the phone pops up.
+    /// Urgent ones start with "Urgent!". Closed ones stay in the Alerts tab while they last.
     private func warnAboutNewUrgentProblems() {
         guard let interface else { return }
-        let urgent = engine.active.filter { $0.value.level == .danger }
-        let new = urgent.keys.filter { !shownUrgent.contains($0) }
-        shownUrgent = Set(urgent.keys)
-        guard let key = new.first, let finding = urgent[key], interface.presentedTemplate == nil else { return }
-        var lines = [finding.message]
-        if !finding.advice.isEmpty { lines.append(finding.advice) }
+        let groups = AlertGroup.from(engine.active)
+        let keys = Set(groups.map(\.popupKey))
+        shownAlerts.formIntersection(keys)          // ended ones can pop up again if they come back
+        guard interface.presentedTemplate == nil,
+              let next = groups.first(where: { !shownAlerts.contains($0.popupKey) }) else { return }
+        shownAlerts.insert(next.popupKey)
+        let head = (next.isUrgent ? "Urgent! " : "Warning: ") + next.title
+        // The car shows the longest of these that fits its screen.
+        var variants: [String] = []
+        if !next.advice.isEmpty { variants.append(head + ". " + next.advice) }
+        variants.append(head)
         let ok = CPAlertAction(title: "OK", style: .cancel) { [weak self] _ in
             self?.interface?.dismissTemplate(animated: true, completion: nil)
         }
-        interface.presentTemplate(CPAlertTemplate(titleVariants: lines, actions: [ok]), animated: true, completion: nil)
+        interface.presentTemplate(CPAlertTemplate(titleVariants: variants, actions: [ok]), animated: true, completion: nil)
     }
 }

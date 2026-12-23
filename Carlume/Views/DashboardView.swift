@@ -14,6 +14,8 @@ struct DashboardView: View {
     @ObservedObject private var account = Account.shared
     @Environment(\.viewerClose) private var viewerClose
     @Environment(\.viewerDetails) private var viewerDetails
+    /// Alerts closed on the pop-up. They stay in the Alerts tab while they're still active.
+    @State private var closedAlerts: Set<String> = []
 
     /// Set when a manager is looking at a fleet vehicle; nil on the phone in the car.
     private var remote: RemoteInfo? { engine.remote }
@@ -45,9 +47,8 @@ struct DashboardView: View {
                         }
                     }
                     if engine.enginePaused { pausedRow }
-                    ForEach(problems, id: \.self) { key in
-                        if let f = engine.active[key] { Banner(finding: f) }
-                    }
+                    // Warnings pop up over the screen (see `popup`); here they take one small line.
+                    if !alertGroups.isEmpty && pendingAlert == nil { activeAlertsRow }
                     if engine.milOn == true {
                         checkEngineRow
                     }
@@ -75,6 +76,11 @@ struct DashboardView: View {
                 }
                 .padding()
                 .animation(.easeInOut(duration: 0.25), value: layout.order)
+            }
+            .overlay { popup }
+            .onChange(of: alertGroups.map(\.popupKey)) { _, keys in
+                // Forget closed alerts once they end, so they pop up again if they come back.
+                closedAlerts.formIntersection(keys)
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
@@ -245,10 +251,54 @@ struct DashboardView: View {
     private func value(_ key: String) -> Double? { engine.values[key]?.value }
     private func has(_ key: String) -> Bool { engine.values[key] != nil }
 
-    private var problems: [String] {
-        engine.active.filter { $0.value.level != .info }
-            .sorted { ($0.value.level == .danger ? 0 : 1, $0.key) < ($1.value.level == .danger ? 0 : 1, $1.key) }
-            .map { $0.key }
+    private var alertGroups: [AlertGroup] { AlertGroup.from(engine.active) }
+    private var pendingAlert: AlertGroup? { alertGroups.first { !closedAlerts.contains($0.popupKey) } }
+
+    // MARK: - Alert pop-up
+
+    @ViewBuilder private var popup: some View {
+        if let a = pendingAlert {
+            let left = alertGroups.filter { !closedAlerts.contains($0.popupKey) }.count - 1
+            ZStack {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { close(a) }
+                AlertPopupCard(alert: a, more: left,
+                               close: { close(a) },
+                               closeAll: { closedAlerts.formUnion(alertGroups.map(\.popupKey)) })
+                    .padding(24)
+                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+            }
+            .animation(.spring(duration: 0.3), value: a.popupKey)
+        }
+    }
+
+    private func close(_ a: AlertGroup) {
+        withAnimation(.easeOut(duration: 0.2)) { _ = closedAlerts.insert(a.popupKey) }
+    }
+
+    /// One line on the Live screen while alerts are active; tap it to see them again.
+    private var activeAlertsRow: some View {
+        let urgent = alertGroups.filter(\.isUrgent).count
+        let warnings = alertGroups.count - urgent
+        var parts: [String] = []
+        if urgent > 0 { parts.append("\(urgent) urgent") }
+        if warnings > 0 { parts.append("\(warnings) warning\(warnings == 1 ? "" : "s")") }
+        let tint: Color = urgent > 0 ? .red : .orange
+        return Button {
+            withAnimation { closedAlerts = [] }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: urgent > 0 ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .pulsing(urgent > 0)
+                Text(parts.joined(separator: ", ") + " active").font(.subheadline.bold())
+                Spacer()
+                Text("Show").font(.subheadline)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(tint.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func activeHealth(_ match: (String) -> Bool) -> Bool {
@@ -576,6 +626,53 @@ struct DashboardView: View {
     private var othersGrid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 10) {
         }
+    }
+}
+
+/// The pop-up for one alert. Urgent ones get a red "Urgent!" header.
+struct AlertPopupCard: View {
+    let alert: AlertGroup
+    let more: Int
+    let close: () -> Void
+    let closeAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: alert.isUrgent ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .pulsing(alert.isUrgent)
+                Text(alert.isUrgent ? "URGENT!" : "Warning").font(.headline.weight(.heavy))
+                Spacer()
+                if more > 0 { Text("+\(more) more").font(.caption.bold()).opacity(0.85) }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(alert.level.color.gradient)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(alert.title).font(.title3.bold())
+                if let d = alert.detail { Text(d).font(.subheadline.monospacedDigit()) }
+                if !alert.advice.isEmpty {
+                    Text(alert.advice).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Text("It stays in the Alerts tab after you close it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    if more > 0 { Button("Close all", action: closeAll).buttonStyle(.bordered) }
+                    Spacer()
+                    Button(more > 0 ? "Next" : "OK", action: close)
+                        .buttonStyle(.borderedProminent)
+                        .tint(alert.level.color)
+                }
+                .padding(.top, 4)
+            }
+            .padding(.horizontal, 14).padding(.bottom, 14)
+        }
+        .background(Color(.systemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(alert.level.color, lineWidth: alert.isUrgent ? 3 : 1.5))
+        .shadow(radius: 20)
+        .frame(maxWidth: 420)
     }
 }
 
