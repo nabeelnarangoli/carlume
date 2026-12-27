@@ -34,6 +34,9 @@ final class VehicleStore: ObservableObject {
     @Published private(set) var vehicles: [VehicleProfile] = []
     @Published var profile: VehicleProfile = VehicleProfile() {
         didSet {
+            if profile.id != oldValue.id || profile.created != oldValue.created {
+                NotificationCenter.default.post(name: .carlumeVehicleChanged, object: nil)
+            }
             guard !loading else { return }
             if let i = vehicles.firstIndex(where: { $0.id == profile.id }) {
                 vehicles[i] = profile
@@ -47,6 +50,10 @@ final class VehicleStore: ObservableObject {
     private var loading = false
 
     init() { reloadForScope() }
+
+    /// What learned history (warm-up, running temperature, battery) is kept under: the
+    /// vehicle in use, or one shared slot per account when no vehicle is set up.
+    var learningKey: String { "." + (profile.created ? profile.id.uuidString : DataScope.current + ".none") }
 
     private static func key(_ scope: String) -> String { "garage." + scope }
 
@@ -311,4 +318,9 @@ enum VINDecoder {
         if d.contains("rwd") || d.contains("rear") { return .rwd }
         return nil
     }
+}
+
+extension Notification.Name {
+    /// The vehicle in use changed (switched, added first, or another account signed in).
+    static let carlumeVehicleChanged = Notification.Name("carlumeVehicleChanged")
 }

@@ -102,6 +102,17 @@ final class MonitorEngine: ObservableObject {
         guard !started, remote == nil else { return }
         started = true
         notifier.requestPermission()
+        NotificationCenter.default.addObserver(forName: .carlumeVehicleChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            // A drive in progress is dropped rather than saved to the wrong vehicle.
+            self.learner.reload()
+            self.battery.reload()
+        }
+        // The app is being closed: keep the drive's learned temperature.
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.learner.endDrive(learn: !self.demoMode)
+        }
         trips.onEvent = { [weak self] kind, value in self?.drivingEvent(kind, value: value) }
         CorneringWatch.shared.onSharpTurn = { [weak self] g in
             guard let self else { return }
@@ -218,6 +229,9 @@ final class MonitorEngine: ObservableObject {
             raise(kind: "connection", message: "Reader disconnected: \(reason)", level: .info, advice: "")
         }
         health.resetDrive()
+        // The reader went away (often the first thing at key-off): end the drive here too,
+        // so it's still learned from.
+        learner.endDrive(learn: !demoMode)
         LocationWatch.shared.setDriving(false)
         CorneringWatch.shared.setDriving(false)
         enginePaused = false

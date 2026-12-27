@@ -396,3 +396,7 @@ Alert notifications can be switched off inside the app (bell on the Live screen,
 ## Reader log
 
 Settings > Reader > Reader log shows the last 500 lines of the conversation with the reader (→ sent, ← answered, ✕ no answer) and which Bluetooth channels were picked, with Share and Copy. It's kept in memory only. Bluetooth set-up now also listens on every notify channel of the chosen service, tries short vendor-style services first for unknown readers, and if the reader doesn't answer ATZ it switches between writing with and without response once.
+
+## Learning (warm-up and running temperature)
+
+A drive's usual running temperature is saved when the engine stops, when the reader disconnects (often the first thing at key-off), and when the app closes; while driving it's also kept every minute as a "pending" value, which is counted the next time the app opens if the drive never ended cleanly. A start counts as cold below 50 °C, or up to 20 °C above the outside air temperature (max 65 °C) when the car reports it, so hot-climate starts are learned too. Warm-up, running temperature and battery history are kept per vehicle; what was learned before goes to the vehicle in use at the update.

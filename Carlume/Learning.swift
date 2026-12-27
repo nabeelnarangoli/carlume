@@ -12,24 +12,44 @@ final class WarmupLearner {
     private enum Key {
         static let warmup = "learn.warmupMinutes"
         static let running = "learn.runningTemps"
+        static let pending = "learn.pendingRunning"
     }
     static let minDrives = 3
     static let warmTarget = 80.0          // °C counted as warm
-    static let coldStartMax = 50.0        // a start below this counts as a cold start
+    static let coldStartMax = 50.0        // a start below this counts as a cold start (more on hot days)
 
-    private(set) var warmupHistory: [Double]
-    private(set) var runningHistory: [Double]
+    private(set) var warmupHistory: [Double] = []
+    private(set) var runningHistory: [Double] = []
 
     // This drive
     private var driveStart: Date?
     private var coldStart = false
     private var warmRecorded = false
-    private var warmSamples: [(t: Date, v: Double)] = []
+    private var warmSamples: [(t: Date, v: Double)] = []   // the last 10 minutes, for "running hot"
+    private var driveWarm: [Double] = []                    // the whole drive, for its usual temperature
 
-    init() {
+    init() { reload() }
+
+    /// Each vehicle learns on its own; this loads the one in use.
+    func reload() {
+        resetDrive()
         let d = UserDefaults.standard
-        warmupHistory = d.array(forKey: Key.warmup) as? [Double] ?? []
-        runningHistory = d.array(forKey: Key.running) as? [Double] ?? []
+        let k = VehicleStore.shared.learningKey
+        if d.object(forKey: Key.warmup + k) == nil, d.object(forKey: Key.running + k) == nil,
+           d.object(forKey: Key.warmup) != nil || d.object(forKey: Key.running) != nil {
+            // Learned before each vehicle had its own: it belongs to the vehicle in use now.
+            d.set(d.array(forKey: Key.warmup), forKey: Key.warmup + k)
+            d.set(d.array(forKey: Key.running), forKey: Key.running + k)
+            d.removeObject(forKey: Key.warmup)
+            d.removeObject(forKey: Key.running)
+        }
+        warmupHistory = d.array(forKey: Key.warmup + k) as? [Double] ?? []
+        runningHistory = d.array(forKey: Key.running + k) as? [Double] ?? []
+        // A drive the app couldn't finish (reader lost power, app closed): keep what it saw.
+        if let v = d.object(forKey: Key.pending + k) as? Double {
+            d.removeObject(forKey: Key.pending + k)
+            remember(v, in: &runningHistory)
+        }
     }
 
     var ready: Bool { warmupHistory.count >= Self.minDrives || runningHistory.count >= Self.minDrives }
@@ -40,7 +60,17 @@ final class WarmupLearner {
     func forget() {
         warmupHistory = []
         runningHistory = []
+        resetDrive()
+        UserDefaults.standard.removeObject(forKey: Key.pending + VehicleStore.shared.learningKey)
         save()
+    }
+
+    private func resetDrive() {
+        driveStart = nil
+        coldStart = false
+        warmRecorded = false
+        warmSamples = []
+        driveWarm = []
     }
 
     /// Called every round with fresh numbers. `learn` is false in Demo mode, so the pretend
@@ -52,10 +82,12 @@ final class WarmupLearner {
 
         if rpm > 400 {
             if driveStart == nil {
+                resetDrive()
                 driveStart = now
-                coldStart = coolant < Self.coldStartMax
-                warmRecorded = false
-                warmSamples = []
+                // On a hot day a parked engine doesn't cool to 50 °C, so a start well below
+                // running temperature still counts as cold: up to 20 °C above the outside air.
+                let coldMark = values["ambient"].map { min(max(Self.coldStartMax, $0 + 20), 65) } ?? Self.coldStartMax
+                coldStart = coolant < coldMark
             }
         } else if rpm < 250, driveStart != nil {
             endDrive(learn: learn)
@@ -80,6 +112,13 @@ final class WarmupLearner {
         if coolant >= Self.warmTarget, speed >= 30, minutes >= 8 {
             warmSamples.append((now, coolant))
             warmSamples.removeAll { now.timeIntervalSince($0.t) > 600 }
+            driveWarm.append(coolant)
+            if driveWarm.count > 20_000 { driveWarm.removeFirst(driveWarm.count - 20_000) }
+            // Keep this drive's usual temperature as it goes, so it isn't lost if the drive
+            // ends without the app seeing the engine stop.
+            if learn, driveWarm.count >= 60, driveWarm.count % 60 == 0 {
+                UserDefaults.standard.set(median(driveWarm), forKey: Key.pending + VehicleStore.shared.learningKey)
+            }
             let recent = warmSamples.filter { now.timeIntervalSince($0.t) <= 180 }.map(\.v)
             if recent.count >= 20, let usual = usualRunning {
                 let avg = recent.reduce(0, +) / Double(recent.count)
@@ -93,13 +132,14 @@ final class WarmupLearner {
         return found
     }
 
-    /// The engine stopped: keep this drive's usual running temperature.
+    /// The engine stopped, the reader went away or the app is closing: keep this drive's
+    /// usual running temperature.
     func endDrive(learn: Bool) {
-        if learn, warmSamples.count >= 60 {
-            remember(median(warmSamples.map(\.v)), in: &runningHistory)
+        UserDefaults.standard.removeObject(forKey: Key.pending + VehicleStore.shared.learningKey)
+        if learn, driveWarm.count >= 60 {
+            remember(median(driveWarm), in: &runningHistory)
         }
-        driveStart = nil
-        warmSamples = []
+        resetDrive()
     }
 
     private func remember(_ v: Double, in list: inout [Double]) {
@@ -109,8 +149,9 @@ final class WarmupLearner {
     }
 
     private func save() {
-        UserDefaults.standard.set(warmupHistory, forKey: Key.warmup)
-        UserDefaults.standard.set(runningHistory, forKey: Key.running)
+        let k = VehicleStore.shared.learningKey
+        UserDefaults.standard.set(warmupHistory, forKey: Key.warmup + k)
+        UserDefaults.standard.set(runningHistory, forKey: Key.running + k)
     }
 
     private func median(_ a: [Double]) -> Double {
@@ -144,11 +185,21 @@ final class BatteryHealth: ObservableObject {
     private var current: BatteryStart?
     private var startedAt: Date?
 
-    init() {
-        if let data = UserDefaults.standard.data(forKey: Self.key),
-           let list = try? JSONDecoder().decode([BatteryStart].self, from: data) {
-            starts = list
+    init() { reload() }
+
+    private var storageKey: String { Self.key + VehicleStore.shared.learningKey }
+
+    /// Each vehicle keeps its own battery history; this loads the one in use.
+    func reload() {
+        let d = UserDefaults.standard
+        if d.data(forKey: storageKey) == nil, let old = d.data(forKey: Self.key) {
+            d.set(old, forKey: storageKey)          // from before vehicles had their own
+            d.removeObject(forKey: Self.key)
         }
+        starts = d.data(forKey: storageKey).flatMap { try? JSONDecoder().decode([BatteryStart].self, from: $0) } ?? []
+        current = nil
+        startedAt = nil
+        lastResting = nil
     }
 
     /// While parked: each light voltage check.
@@ -174,7 +225,7 @@ final class BatteryHealth: ObservableObject {
         if Date().timeIntervalSince(t) >= 180 {
             starts.append(c)
             if starts.count > 40 { starts.removeFirst(starts.count - 40) }
-            if let data = try? JSONEncoder().encode(starts) { UserDefaults.standard.set(data, forKey: Self.key) }
+            if let data = try? JSONEncoder().encode(starts) { UserDefaults.standard.set(data, forKey: storageKey) }
             current = nil
             startedAt = nil
         }
@@ -182,7 +233,7 @@ final class BatteryHealth: ObservableObject {
 
     func forget() {
         starts = []
-        UserDefaults.standard.removeObject(forKey: Self.key)
+        UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
     /// Resting readings after at least 30 minutes parked; shorter rests read high.
