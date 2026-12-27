@@ -33,6 +33,7 @@ struct SettingsView: View {
     @AppStorage(AppSettings.crashDetection) private var crashDetection = true
     @AppStorage(AppSettings.weeklyReport) private var weeklyReport = true
     @AppStorage(AppSettings.alertSound) private var alertSound = true
+    @AppStorage(AppSettings.alertNotifications) private var alertNotifications = true
     @State private var demo = UserDefaults.standard.bool(forKey: AppSettings.demoMode)
     @State private var showPicker = false
     @State private var showVehicle = false
@@ -245,8 +246,10 @@ struct SettingsView: View {
                         .onChange(of: keepScreenOn) { _, _ in engine.updateScreenLock() }
                 }
 
-                Section(header: Text("Notifications"), footer: Text("Alerts also arrive with the app in the background or the phone locked, as long as you don't swipe the app away in the app switcher. The alarm sound plays even with the ring switch on silent, at your media volume, and through CarPlay or Bluetooth when connected. If you hear nothing, turn the volume up.")) {
+                Section(header: Text("Notifications"), footer: Text("With alert notifications off, warnings still show inside Carlume, but your iPhone doesn't notify you or play a sound. You can also switch them with the bell on the Live screen. Alerts also arrive with the app in the background or the phone locked, as long as you don't swipe the app away in the app switcher. The alarm sound plays even with the ring switch on silent, at your media volume, and through CarPlay or Bluetooth when connected. If you hear nothing, turn the volume up.")) {
+                    Toggle("Alert notifications", isOn: $alertNotifications)
                     Toggle("Play an alarm sound for alerts", isOn: $alertSound)
+                        .disabled(!alertNotifications)
                     Button("Send a test notification") { engine.sendTestNotification() }
                 }
 

@@ -12,7 +12,9 @@ final class AlertSound: NSObject, AVAudioPlayerDelegate {
     private lazy var warning = Self.wav(beeps: 2, freq: 880)
     private lazy var urgent = Self.wav(beeps: 4, freq: 1046)
 
-    var enabled: Bool { UserDefaults.standard.bool(forKey: AppSettings.alertSound) }
+    var enabled: Bool {
+        UserDefaults.standard.bool(forKey: AppSettings.alertNotifications) && UserDefaults.standard.bool(forKey: AppSettings.alertSound)
+    }
 
     func play(_ level: AlertLevel) {
         guard enabled else { return }

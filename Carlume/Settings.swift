@@ -36,6 +36,7 @@ enum AppSettings {
     static let crashDetection = "crashDetection"
     static let weeklyReport = "weeklyReport"
     static let alertSound = "alertSound"
+    static let alertNotifications = "alertNotifications"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -70,6 +71,7 @@ enum AppSettings {
             crashDetection: true,
             weeklyReport: true,
             alertSound: true,
+            alertNotifications: true,
         ])
     }
 }

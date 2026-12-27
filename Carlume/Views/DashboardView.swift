@@ -22,6 +22,7 @@ struct DashboardView: View {
     private var profile: VehicleProfile { remote?.profile ?? vehicles.profile }
 
     @AppStorage(AppSettings.coolantWarn) private var coolantWarn = 108.0
+    @AppStorage(AppSettings.alertNotifications) private var alertNotifications = true
     @AppStorage(AppSettings.coolantDanger) private var coolantDanger = 115.0
     @AppStorage(AppSettings.batteryRunningMin) private var batteryRunningMin = 13.0
 
@@ -89,6 +90,15 @@ struct DashboardView: View {
                     Button { showArrange = true } label: { Label("Arrange", systemImage: "square.grid.2x2") }
                 }
                 ViewerCloseButton(close: viewerClose)
+                if viewerDetails == nil {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { alertNotifications.toggle() } label: {
+                            Label(alertNotifications ? "Alert notifications on" : "Alert notifications off",
+                                  systemImage: alertNotifications ? "bell.fill" : "bell.slash")
+                        }
+                        .accessibilityHint("Turns iPhone notifications and the alarm sound for alerts on or off")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if let viewerDetails {
                         NavigationLink { viewerDetails } label: { Label("Fleet details", systemImage: "list.bullet.clipboard") }

@@ -20,6 +20,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     func notify(key: String, title: String, body: String, level: AlertLevel, force: Bool = false) {
         if level == .info && !force { return }
+        // Switched off in the app: warnings still show on Carlume's own screens.
+        if !force && !UserDefaults.standard.bool(forKey: AppSettings.alertNotifications) { return }
         let now = Date()
         if !force, let last = lastSent[key], now.timeIntervalSince(last) < repeatAfter { return }
         lastSent[key] = now
