@@ -39,6 +39,8 @@ final class BLELink: NSObject, ObservableObject, OBDTransport {
     private var seen: [UUID: CBPeripheral] = [:]
     private var writeChar: CBCharacteristic?
     private var notifyChar: CBCharacteristic?
+    /// Every channel the reader may answer on (some send replies on a second one).
+    private var listenChars: Set<CBUUID> = []
     private var writeType: CBCharacteristicWriteType = .withoutResponse
     private var servicesLeft = 0
     private(set) var ready = false
@@ -139,13 +141,21 @@ final class BLELink: NSObject, ObservableObject, OBDTransport {
         func char(_ uuid: String) -> CBCharacteristic? {
             chars.first(where: { $0.1.uuid == CBUUID(string: uuid) })?.1
         }
+        for (svc, c) in chars {
+            ReaderTrace.shared.add("BLE", "service \(svc.uuid.uuidString) channel \(c.uuid.uuidString): \(Self.describe(c.properties))")
+        }
         for (_, n, w) in knownSets {
-            if let nc = char(n), let wc = char(w), nc.properties.contains(.notify) {
+            if let nc = char(n), let wc = char(w), nc.properties.contains(.notify) || nc.properties.contains(.indicate) {
                 use(p, notify: nc, write: wc)
                 return
             }
         }
-        for svc in p.services ?? [] where !skipServices.contains(svc.uuid.uuidString.uppercased()) {
+        // Unknown reader: a service with both a notify and a write channel. The short
+        // vendor-style IDs (FFxx and similar) come first, as OBD readers use those.
+        let candidates = (p.services ?? [])
+            .filter { !skipServices.contains($0.uuid.uuidString.uppercased()) }
+            .sorted { ($0.uuid.uuidString.count == 4 ? 0 : 1) < ($1.uuid.uuidString.count == 4 ? 0 : 1) }
+        for svc in candidates {
             let cs = svc.characteristics ?? []
             let nc = cs.first { $0.properties.contains(.notify) || $0.properties.contains(.indicate) }
             let wc = cs.first { $0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse) }
@@ -155,13 +165,42 @@ final class BLELink: NSObject, ObservableObject, OBDTransport {
             }
         }
         state = "Connected, but this doesn't look like an OBD reader"
+        ReaderTrace.shared.add("BLE", "no service with both a notify and a write channel")
+    }
+
+    private static func describe(_ p: CBCharacteristicProperties) -> String {
+        var out: [String] = []
+        if p.contains(.read) { out.append("read") }
+        if p.contains(.write) { out.append("write") }
+        if p.contains(.writeWithoutResponse) { out.append("write-no-response") }
+        if p.contains(.notify) { out.append("notify") }
+        if p.contains(.indicate) { out.append("indicate") }
+        return out.joined(separator: ", ")
+    }
+
+    /// Some readers only take commands one way. If the reader doesn't answer the first
+    /// command, Carlume tries the other way of writing, when the channel allows both.
+    func switchWriteType() -> Bool {
+        guard let w = writeChar, w.properties.contains(.write), w.properties.contains(.writeWithoutResponse) else { return false }
+        writeType = writeType == .withResponse ? .withoutResponse : .withResponse
+        ReaderTrace.shared.add("BLE", "no answer, now writing \(writeType == .withResponse ? "with" : "without") response")
+        return true
     }
 
     private func use(_ p: CBPeripheral, notify: CBCharacteristic, write: CBCharacteristic) {
         notifyChar = notify
         writeChar = write
         writeType = write.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        listenChars = [notify.uuid]
         p.setNotifyValue(true, for: notify)
+        // Also listen on the service's other notify channels, in case replies come there.
+        if let svc = notify.service {
+            for c in svc.characteristics ?? [] where c != notify && (c.properties.contains(.notify) || c.properties.contains(.indicate)) {
+                listenChars.insert(c.uuid)
+                p.setNotifyValue(true, for: c)
+            }
+        }
+        ReaderTrace.shared.add("BLE", "using \(p.name ?? "reader"): listen \(notify.uuid.uuidString), write \(write.uuid.uuidString) \(writeType == .withResponse ? "with" : "without") response")
     }
 }
 
@@ -198,6 +237,7 @@ extension BLELink: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        ReaderTrace.shared.add("BLE", "connected to \(peripheral.name ?? "reader")")
         discover(peripheral)
     }
 
@@ -208,6 +248,7 @@ extension BLELink: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         let wasReady = ready
+        ReaderTrace.shared.add("BLE", "disconnected" + (error.map { ": \($0.localizedDescription)" } ?? ""))
         ready = false
         writeChar = nil
         notifyChar = nil
@@ -241,11 +282,12 @@ extension BLELink: CBPeripheralDelegate {
             onReady?()
         } else if let error {
             state = "Reader refused updates: \(error.localizedDescription)"
+            ReaderTrace.shared.add("BLE", "notify refused: \(error.localizedDescription)")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard characteristic == notifyChar, let data = characteristic.value else { return }
+        guard listenChars.contains(characteristic.uuid), let data = characteristic.value else { return }
         onData?(data)
     }
 }

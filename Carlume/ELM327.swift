@@ -32,6 +32,7 @@ final class ELM327 {
     func command(_ cmd: String, timeout: TimeInterval = 4, done: @escaping Completion) {
         // The read-only guard: nothing that could change the car leaves the phone.
         guard ReadOnlyGuard.isAllowed(cmd) else {
+            ReaderTrace.shared.add("blocked", cmd)
             done(.failure(ELMError.blocked(cmd)))
             return
         }
@@ -54,9 +55,12 @@ final class ELM327 {
         let id = nextID
         pending = (item.cmd, id, item.done)
         buffer = ""
+        ReaderTrace.shared.add("→", item.cmd)
         transport.send(Data((item.cmd + "\r").utf8))
         DispatchQueue.main.asyncAfter(deadline: .now() + item.timeout) { [weak self] in
             guard let self, let p = self.pending, p.id == id else { return }
+            let partial = self.buffer.replacingOccurrences(of: "\r", with: " | ").replacingOccurrences(of: "\n", with: "")
+            ReaderTrace.shared.add("✕", "\(p.cmd): no answer in \(Int(item.timeout)) s" + (partial.isEmpty ? "" : ", got only: \(partial)"))
             self.pending = nil
             p.done(.failure(ELMError.timeout(p.cmd)))
             self.pump()
@@ -67,6 +71,8 @@ final class ELM327 {
         buffer += String(decoding: data, as: UTF8.self)
         guard let range = buffer.range(of: ">"), let p = pending else { return }
         let raw = String(buffer[..<range.lowerBound])
+        ReaderTrace.shared.add("←", raw.replacingOccurrences(of: "\r", with: " | ").replacingOccurrences(of: "\n", with: "")
+                                    .trimmingCharacters(in: CharacterSet(charactersIn: " |")))
         buffer = ""
         pending = nil
         var lines = raw.components(separatedBy: CharacterSet(charactersIn: "\r\n"))

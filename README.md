@@ -392,3 +392,7 @@ Notifications use the iPhone's sound, which the ring switch mutes. So Carlume al
 Your vehicles > Read the VIN from the car connects to the reader if needed (waits up to 60 s), then asks mode 09 PID 02 and, on CAN cars that don't answer it, 22 F190 (the standard VIN data request). Both are read-only. Camera scanning only appears if the car won't share it.
 
 Alert notifications can be switched off inside the app (bell on the Live screen, or Settings > Notifications > Alert notifications). Off means no iPhone notifications and no alarm tone; warnings still show on Carlume's own screens, and family contacts and the fleet manager are still told. The test notification always goes through.
+
+## Reader log
+
+Settings > Reader > Reader log shows the last 500 lines of the conversation with the reader (→ sent, ← answered, ✕ no answer) and which Bluetooth channels were picked, with Share and Copy. It's kept in memory only. Bluetooth set-up now also listens on every notify channel of the chosen service, tries short vendor-style services first for unknown readers, and if the reader doesn't answer ATZ it switches between writing with and without response once.

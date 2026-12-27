@@ -181,6 +181,7 @@ struct SettingsView: View {
                             Button("Forget this reader", role: .destructive) { ble.forgetReader() }
                         }
                     }
+                    NavigationLink("Reader log (for troubleshooting)") { ReaderTraceView() }
                 }
 
                 Section(header: Text("Coolant and thermostat"),

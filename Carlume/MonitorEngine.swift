@@ -228,7 +228,7 @@ final class MonitorEngine: ObservableObject {
 
     // MARK: - Session set-up
 
-    private func startSession(transport: OBDTransport) {
+    private func startSession(transport: OBDTransport, retried: Bool = false) {
         session += 1
         let sid = session
         let elm = ELM327(transport: transport)
@@ -253,7 +253,13 @@ final class MonitorEngine: ObservableObject {
         // Reset the reader, then: no echo, no extra line feeds, spaces on, headers on,
         // adaptive timing, and up to 400 ms for a slow computer to answer (some makes,
         // like Nissan, answer later than GM).
-        elm.command("ATZ", timeout: 5) { [weak self] _ in
+        if !retried { ReaderTrace.shared.add("—", "new session" + (demoMode ? " (demo)" : "")) }
+        elm.command("ATZ", timeout: 5) { [weak self] result in
+            // No answer at all: try the reader's other way of taking commands, once.
+            if case .failure = result, let self, !retried, !self.demoMode, !self.usesWiFi, self.ble.switchWriteType() {
+                self.startSession(transport: transport, retried: true)
+                return
+            }
             self?.after(1) {
                 self?.sendAll(["ATE0", "ATL0", "ATS1", "ATH1", "ATAT1", "ATST64"], sid: sid) {
                     guard let self else { return }
