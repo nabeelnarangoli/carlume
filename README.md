@@ -382,3 +382,11 @@ All of these only read from the car. Limits are in Settings on the Live screen (
 ## Location
 
 Carlume doesn't follow the phone's location. It reads it once, only when a possible crash is detected, to put a map link in the alert to the emergency contacts (`LocationWatch.fetchOnce`). While driving with crash detection on, it only asks for permission so that reading works when needed. The fleet "stay inside an area" rule was removed because it needed the location all the time; saving the rules switches off any area set before.
+
+## Alert sound
+
+Notifications use the iPhone's sound, which the ring switch mutes. So Carlume also plays its own short tone (`AlertSound`, made in code): one beep for information, two for a warning, four for urgent. It plays on screen, in the background (`audio` background mode) and on silent, at media volume, and only lowers other audio for a moment. On screen the notification's own sound is left out so the tone isn't doubled. Settings > Notifications > Play an alarm sound for alerts turns it off. Urgent alerts are marked Time Sensitive; to let them through a Focus, add the Time Sensitive Notifications capability in Xcode.
+
+## Reading the VIN
+
+Your vehicles > Read the VIN from the car connects to the reader if needed (waits up to 60 s), then asks mode 09 PID 02 and, on CAN cars that don't answer it, 22 F190 (the standard VIN data request). Both are read-only. Camera scanning only appears if the car won't share it.

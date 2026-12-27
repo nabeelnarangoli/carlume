@@ -366,23 +366,65 @@ final class MonitorEngine: ObservableObject {
 
     /// Asks the car for its VIN now (mode 09 PID 02, a read-only request). Nil if the
     /// car doesn't answer within 10 seconds or doesn't share its VIN.
-    func readVIN(done: @escaping (String?) -> Void) {
-        if demoMode { done(vehicleInfo["VIN"]); return }
-        guard connected, elm != nil else { done(nil); return }
+    /// Reads the VIN (chassis number) when asked, connecting to the car first if needed.
+    /// Read-only: mode 09 PID 02, then the standard "read data" request for the VIN (22 F190)
+    /// that many newer cars answer instead. `done` gives the VIN, or why there isn't one.
+    func readVIN(progress: @escaping (String) -> Void = { _ in },
+                 done: @escaping (_ vin: String?, _ problem: String?) -> Void) {
+        if demoMode { done(vehicleInfo["VIN"], nil); return }
+        guard remote == nil else { done(nil, "Only the phone connected to the car can read its VIN."); return }
+        if connected, elm != nil { askVIN(progress: progress, done: done); return }
+        progress("Connecting to the car…")
+        connectChosenReader()
+        waitForCar(seconds: 60) { [weak self] ok in
+            guard let self else { return }
+            if ok {
+                self.askVIN(progress: progress, done: done)
+            } else if self.carNotAnswering {
+                done(nil, "The reader is connected, but the car isn't answering. Switch the ignition on (engine running is best) and try again.")
+            } else {
+                done(nil, "Couldn't connect to the reader (\(self.linkState)). Check it's plugged in, and chosen under Reader in Settings.")
+            }
+        }
+    }
+
+    private func waitForCar(seconds: Int, done: @escaping (Bool) -> Void) {
+        if connected && elm != nil { done(true); return }
+        if seconds <= 0 { done(false); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.waitForCar(seconds: seconds - 1, done: done)
+        }
+    }
+
+    private func askVIN(progress: @escaping (String) -> Void, done: @escaping (String?, String?) -> Void) {
+        progress("Reading the VIN…")
+        let sid = session
         var finished = false
-        query(0x09, 0x02, sid: session) { [weak self] p in
+        let finish: (String?) -> Void = { [weak self] vin in
             guard !finished else { return }
             finished = true
-            let text = (OBD.ascii(p) ?? "").uppercased().filter { $0.isLetter || $0.isNumber }
-            let vin = text.count >= 17 ? String(text.suffix(17)) : nil
             if let vin { self?.vehicleInfo["VIN"] = vin }
-            done(vin)
+            done(vin, vin == nil ? "The car didn't share its VIN over OBD. Some cars don't, mostly older ones. You can type it from the label instead." : nil)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-            guard !finished else { return }
-            finished = true
-            done(nil)
+        query(0x09, 0x02, sid: sid) { [weak self] p in
+            if let vin = Self.vin(from: p) { finish(vin); return }
+            guard let self, sid == self.session, let elm = self.elm, OBD.isCAN(OBD.activeProtocol) else { finish(nil); return }
+            elm.command("22F190", timeout: 6) { result in
+                var vin: String?
+                if case .success(let lines) = result {
+                    for (_, p) in OBD.parseCANLines(lines) where p.count > 3 && p[0] == 0x62 && p[1] == 0xF1 && p[2] == 0x90 {
+                        if let v = Self.vin(from: p) { vin = v; break }
+                    }
+                }
+                finish(vin)
+            }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { finish(nil) }
+    }
+
+    private static func vin(from p: [UInt8]?) -> String? {
+        let text = (OBD.ascii(p) ?? "").uppercased().filter { $0.isLetter || $0.isNumber }
+        return text.count >= 17 ? String(text.suffix(17)) : nil
     }
 
     /// VIN and engine computer name (mode 09), read once per connection.

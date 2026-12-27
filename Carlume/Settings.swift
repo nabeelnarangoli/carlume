@@ -35,6 +35,7 @@ enum AppSettings {
     static let corneringG = "corneringG"
     static let crashDetection = "crashDetection"
     static let weeklyReport = "weeklyReport"
+    static let alertSound = "alertSound"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -68,6 +69,7 @@ enum AppSettings {
             corneringG: 0.4,
             crashDetection: true,
             weeklyReport: true,
+            alertSound: true,
         ])
     }
 }

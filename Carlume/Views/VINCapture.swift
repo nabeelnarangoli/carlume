@@ -1,44 +1,50 @@
 import SwiftUI
 import VisionKit
 
-/// Two ways to fill in a VIN without typing it: ask the car (read-only, mode 09 PID 02),
-/// or scan the label with the camera.
+/// Fills in a VIN by asking the car over OBD (read-only), connecting first if needed. If the
+/// car won't share it, the label can be scanned with the camera instead.
 struct VINCaptureRows: View {
     @Binding var vin: String
     @EnvironmentObject var engine: MonitorEngine
     @State private var reading = false
     @State private var scanning = false
     @State private var note: String?
+    @State private var failed = false
+    @State private var progressText: String?
 
     var body: some View {
         Button {
             reading = true
             note = nil
-            engine.readVIN { found in
+            failed = false
+            engine.readVIN(progress: { step in progressText = step }) { found, problem in
                 reading = false
+                progressText = nil
                 if let found {
                     vin = found
                     note = "Read from the car: \(found)."
                 } else {
-                    note = "The car didn't share its VIN. Some cars don't, especially older ones. Try scanning it instead."
+                    failed = true
+                    note = problem
                 }
             }
         } label: {
-            Label(reading ? "Reading the VIN from the car…" : "Read the VIN from the car",
+            Label(reading ? (progressText ?? "Reading the VIN…") : "Read the VIN from the car (OBD)",
                   systemImage: "antenna.radiowaves.left.and.right")
         }
-        .disabled(reading || !engine.connected || engine.remote != nil)
+        .disabled(reading || engine.remote != nil)
         .sheet(isPresented: $scanning) { scanner }
-        if !engine.connected {
-            Text("To read it from the car, connect the reader with the ignition on.")
+        if !reading && note == nil {
+            Text("Plug in the reader and switch the ignition on. Carlume connects and asks the car for its VIN (chassis number).")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        if VINScannerView.isAvailable {
+        if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
+        // Only if the car won't share it: read the label instead.
+        if failed && VINScannerView.isAvailable {
             Button { scanning = true } label: {
-                Label("Scan the VIN with the camera", systemImage: "camera.viewfinder")
+                Label("Scan the VIN label with the camera", systemImage: "camera.viewfinder")
             }
         }
-        if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
     }
 
     private var scanner: some View {
