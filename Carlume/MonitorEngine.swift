@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import CoreLocation
 
 struct Reading: Equatable {
     let name: String
@@ -946,6 +947,8 @@ final class MonitorEngine: ObservableObject {
         let speed: Double
     }
 
+    private var crashLocation: CLLocation?
+
     /// Set for 30 seconds after a possible crash, while the driver can say they're OK.
     @Published private(set) var crashCheck: CrashCheck?
 
@@ -953,6 +956,9 @@ final class MonitorEngine: ObservableObject {
         guard UserDefaults.standard.bool(forKey: AppSettings.crashDetection), crashCheck == nil, !demoMode else { return }
         let check = CrashCheck(deadline: Date().addingTimeInterval(30), speed: speed)
         crashCheck = check
+        // The one time Carlume reads the location: now, for the alert.
+        crashLocation = nil
+        LocationWatch.shared.fetchOnce { [weak self] l in self?.crashLocation = l }
         blackBox.trigger("crash")
         notifier.notify(key: "crash", title: "\(notificationName): possible crash",
                         body: "Are you OK? Open Carlume to cancel. Your family contacts get an alert in 30 seconds.",
@@ -975,11 +981,24 @@ final class MonitorEngine: ObservableObject {
     func sendCrashAlert() {
         guard let check = crashCheck else { return }
         crashCheck = nil
+        if crashLocation == nil {
+            // "Send now" can come before the reading taken at the crash is ready: wait a little.
+            LocationWatch.shared.fetchOnce(timeout: 8) { [weak self] l in
+                guard let self else { return }
+                if let l { self.crashLocation = l }
+                self.deliverCrashAlert(check)
+            }
+        } else {
+            deliverCrashAlert(check)
+        }
+    }
+
+    private func deliverCrashAlert(_ check: CrashCheck) {
         let speed = Units.shown(check.speed, unit: "km/h")
         let speedText = "\(Int(speed.value.rounded())) \(speed.unit)"
         let when = Date().formatted(date: .omitted, time: .shortened)
         var body = "Carlume saw a sudden stop from \(speedText) at \(when). Please call to check."
-        if let l = LocationWatch.shared.recent {
+        if let l = crashLocation {
             body += "\nLocation: \(LocationWatch.shared.mapsLink(l))"
         } else {
             body += "\nLocation: not available."

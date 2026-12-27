@@ -695,10 +695,8 @@ enum AlertActions {
     static func action(for alert: AlertGroup) -> Action? {
         guard alert.id == "watch:low_fuel" else { return nil }
         let word = RegionStore.shared.countryCode == "US" ? "gas station" : "petrol station"
-        var link = "https://maps.apple.com/?q=" + (word.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "petrol")
-        if let l = LocationWatch.shared.recent {
-            link += String(format: "&sll=%.6f,%.6f", l.coordinate.latitude, l.coordinate.longitude)
-        }
+        let link = "https://maps.apple.com/?q=" + (word.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "petrol")
+        // Maps searches near you itself; Carlume doesn't send it a location.
         return URL(string: link).map { Action(title: "Find \(word)s nearby", icon: "fuelpump.fill", url: $0) }
     }
 }

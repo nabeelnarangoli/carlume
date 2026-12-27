@@ -1,9 +1,8 @@
 import SwiftUI
-import CoreLocation
 
 // MARK: - Rules a manager sets for the fleet's drivers
 
-/// Speed limit, working hours, area and daily driving time. Drivers' phones pick these up when
+/// Speed limit, working hours and daily driving time. Drivers' phones pick these up when
 /// Carlume opens, and warnings about them reach the manager's Alerts.
 struct DriverRulesView: View {
     @ObservedObject var store: FleetStore
@@ -14,14 +13,9 @@ struct DriverRulesView: View {
     @State private var hoursOn = false
     @State private var start = Self.time(6, 0)
     @State private var end = Self.time(22, 0)
-    @State private var areaOn = false
-    @State private var lat: Double?
-    @State private var lon: Double?
-    @State private var radius = 50.0
     @State private var dailyOn = false
     @State private var dailyHours = 9.0
     @State private var saving = false
-    @State private var locating = false
     @State private var message: String?
 
     var body: some View {
@@ -50,29 +44,6 @@ struct DriverRulesView: View {
             }
 
             Section {
-                Toggle("Stay inside an area", isOn: $areaOn)
-                if areaOn {
-                    Button {
-                        Task { await useMyLocation() }
-                    } label: {
-                        Label(locating ? "Finding your location…" : "Use my location as the centre", systemImage: "location.fill")
-                    }
-                    .disabled(locating)
-                    if let lat, let lon {
-                        LabeledContent("Centre", value: String(format: "%.4f, %.4f", lat, lon))
-                        if let url = URL(string: String(format: "https://maps.apple.com/?ll=%.6f,%.6f&q=Fleet%%20area", lat, lon)) {
-                            Link(destination: url) { Label("See it on the map", systemImage: "map") }
-                        }
-                    }
-                    Stepper("Within \(Units.distText(radius))", value: $radius, in: 1...500, step: radius < 20 ? 1 : 10)
-                }
-            } header: {
-                Text("Area")
-            } footer: {
-                Text("You get an alert when a vehicle goes further than this from the centre. It uses the driver's phone location, so it needs location allowed for Carlume on that phone.")
-            }
-
-            Section {
                 Toggle("Daily driving limit", isOn: $dailyOn)
                 if dailyOn {
                     Stepper("\(DriveLimits.hoursText(dailyHours * 60)) a day", value: $dailyHours, in: 1...16, step: 0.5)
@@ -85,7 +56,7 @@ struct DriverRulesView: View {
 
             Section {
                 Button(saving ? "Saving…" : "Save rules") { Task { await save() } }
-                    .disabled(saving || (areaOn && lat == nil))
+                    .disabled(saving)
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             } footer: {
                 Text("Drivers' phones pick up new rules the next time Carlume opens.")
@@ -117,28 +88,7 @@ struct DriverRulesView: View {
             start = Self.time(a / 60, a % 60)
             end = Self.time(b / 60, b % 60)
         }
-        if let a = f.area_lat, let b = f.area_lon {
-            areaOn = true; lat = a; lon = b
-            radius = f.area_radius_km ?? 50
-        }
         if let d = f.daily_limit_min { dailyOn = true; dailyHours = Double(d) / 60 }
-    }
-
-    @MainActor
-    private func useMyLocation() async {
-        locating = true
-        defer { locating = false }
-        let asked = Date()
-        LocationWatch.shared.requestOnce()
-        for _ in 0..<20 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            if let l = LocationWatch.shared.last, l.timestamp >= asked.addingTimeInterval(-60) {
-                lat = l.coordinate.latitude
-                lon = l.coordinate.longitude
-                return
-            }
-        }
-        message = "Couldn't get your location. Check that Carlume is allowed to use it in iPhone Settings."
     }
 
     @MainActor
@@ -151,9 +101,8 @@ struct DriverRulesView: View {
             "speed_limit_kmh": speedOn ? Int(speed) as Any : none,
             "work_start_min": hoursOn ? Self.minutes(start) as Any : none,
             "work_end_min": hoursOn ? Self.minutes(end) as Any : none,
-            "area_lat": areaOn ? (lat as Any? ?? none) : none,
-            "area_lon": areaOn ? (lon as Any? ?? none) : none,
-            "area_radius_km": areaOn ? radius as Any : none,
+            // Carlume doesn't follow drivers' location, so the old area rule is switched off.
+            "area_lat": none, "area_lon": none, "area_radius_km": none,
             "daily_limit_min": dailyOn ? Int((dailyHours * 60).rounded()) as Any : none,
         ]
         do {

@@ -80,73 +80,67 @@ enum DriveLimits {
     }
 }
 
-// MARK: - Where the car is (the phone's GPS)
+// MARK: - Where the car is (the phone's GPS), only for a crash alert
 
-/// The phone's location while driving, for the crash alert, petrol stations nearby and the
-/// fleet's area. It stays on the phone: it's only sent in a crash alert to your family contacts.
+/// Carlume never follows your location. It takes one reading only when a possible crash is
+/// detected, to put in the alert your family contacts get, and nothing else uses it.
 final class LocationWatch: NSObject, CLLocationManagerDelegate {
     static let shared = LocationWatch()
     private let manager = CLLocationManager()
     private(set) var last: CLLocation?
-    private var running = false
+    private var waiting: [(CLLocation?) -> Void] = []
 
     override init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        manager.distanceFilter = 50
-        manager.activityType = .automotiveNavigation
-        manager.pausesLocationUpdatesAutomatically = true
+        manager.desiredAccuracy = kCLLocationAccuracyBest
     }
 
     var authorized: Bool {
         [.authorizedWhenInUse, .authorizedAlways].contains(manager.authorizationStatus)
     }
 
-    /// Recent enough to send in an alert: from the last 10 minutes.
-    var recent: CLLocation? {
-        guard let l = last, Date().timeIntervalSince(l.timestamp) < 600 else { return nil }
-        return l
-    }
-
     func mapsLink(_ l: CLLocation) -> String {
         String(format: "https://maps.apple.com/?ll=%.6f,%.6f&q=Car", l.coordinate.latitude, l.coordinate.longitude)
     }
 
-    /// Follows the car while the engine runs and stops when it stops, to save the phone's battery.
+    /// While driving with crash detection on, asks once for permission (so it's ready if a
+    /// crash happens). It doesn't read the location.
     func setDriving(_ driving: Bool) {
-        if driving == running { return }
-        running = driving
-        if driving {
-            if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
-            guard authorized else { return }
-            manager.allowsBackgroundLocationUpdates = true
-            manager.showsBackgroundLocationIndicator = true
-            manager.startUpdatingLocation()
-        } else {
-            manager.stopUpdatingLocation()
-        }
+        guard driving, UserDefaults.standard.bool(forKey: AppSettings.crashDetection),
+              manager.authorizationStatus == .notDetermined else { return }
+        manager.requestWhenInUseAuthorization()
     }
 
-    /// One reading now, for a manager choosing the fleet's area.
-    func requestOnce() {
-        if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
+    /// One reading now, for a crash alert. Gives nil if there's no permission or no fix
+    /// within `timeout` seconds.
+    func fetchOnce(timeout: TimeInterval = 20, done: @escaping (CLLocation?) -> Void) {
+        guard authorized else { done(nil); return }
+        waiting.append(done)
+        guard waiting.count == 1 else { return }       // a reading is already on its way
+        manager.allowsBackgroundLocationUpdates = true // so it also works with the phone locked
         manager.requestLocation()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.finish(nil) }
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        if running && authorized {
-            manager.allowsBackgroundLocationUpdates = true
-            manager.showsBackgroundLocationIndicator = true
-            manager.startUpdatingLocation()
-        }
+    private func finish(_ l: CLLocation?) {
+        guard !waiting.isEmpty else { return }
+        if let l { last = l }
+        let handlers = waiting
+        waiting = []
+        manager.allowsBackgroundLocationUpdates = false
+        handlers.forEach { $0(l) }
     }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {}
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        if let l = locations.last, l.horizontalAccuracy >= 0, l.horizontalAccuracy < 500 { last = l }
+        finish(locations.last)
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        finish(nil)
+    }
 }
 
 // MARK: - Sharp corners (the phone's motion sensor)
@@ -335,15 +329,6 @@ final class DrivingWatch {
                     found["after_hours"] = Finding(level: .warning,
                         message: "Driving outside working hours",
                         advice: "Working hours are \(FleetRules.timeText(start)) to \(FleetRules.timeText(end))." + managerTold)
-                }
-            }
-            if rules.hasArea, let lat = rules.areaLat, let lon = rules.areaLon, let r = rules.areaRadiusKm,
-               let here = LocationWatch.shared.recent {
-                let km = here.distance(from: CLLocation(latitude: lat, longitude: lon)) / 1000
-                if km > r {
-                    found["outside_area"] = Finding(level: .warning,
-                        message: "Outside the fleet's area: \(Units.distText(km)) from its centre",
-                        advice: "The area is \(Units.distText(r)) around the centre your fleet manager chose." + managerTold)
                 }
             }
         }

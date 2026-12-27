@@ -10,7 +10,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Carlume uses the camera only when you tap Scan the VIN, to read your vehicle's VIN from its label.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Carlume uses your location while you drive to send it with a crash alert to your family contacts, to find petrol stations when fuel is low, and to check a fleet's area. It stays on your phone otherwise.</string>
+	<string>Carlume reads your location only when it detects a possible crash, to send it with the alert to your family contacts. It doesn't follow your location at any other time.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

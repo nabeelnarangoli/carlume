@@ -366,7 +366,7 @@ All of these only read from the car. Limits are in Settings on the Live screen (
 - **Possible crash**: a stop from 30 km/h or more at about 40 km/h per second shows a 30-second countdown, then sends the family alert (ntfy) with the phone's location.
 - **Long idling**, **break reminder**, **daily driving limit** (heads-up 30 min before, Urgent once passed; a fleet or per-driver limit applies instead of the phone's own).
 - **Low fuel** with a button to find petrol stations in Apple Maps.
-- **After-hours use** and **outside the fleet's area** (phone GPS) for fleet vehicles.
+- **After-hours use** for fleet vehicles.
 - **Weekly report card**: Trips > Weekly report card on the phone, Manage > Weekly report card for managers, plus a Sunday 6 PM notification.
 - **Tyre pressure**: All data shows it only if the car sends it; standard OBD-II doesn't, so most cars show "Not shared by this car".
 
@@ -378,3 +378,7 @@ All of these only read from the car. Limits are in Settings on the Live screen (
 - **Vehicles:** Settings > Your vehicles: add, edit, remove, tap to switch. A car reporting a VIN that matches a saved vehicle switches to it.
 - **VIN:** read from the car (09 02) or scanned with the camera (VisionKit), in Your vehicles and in the manager's Add a vehicle.
 - **Guest and accounts:** each account and the guest keep their own vehicles and trips (`DataScope`). The vehicle saved before this change moves to the first account that signs in.
+
+## Location
+
+Carlume doesn't follow the phone's location. It reads it once, only when a possible crash is detected, to put a map link in the alert to the emergency contacts (`LocationWatch.fetchOnce`). While driving with crash detection on, it only asks for permission so that reading works when needed. The fleet "stay inside an area" rule was removed because it needed the location all the time; saving the rules switches off any area set before.
