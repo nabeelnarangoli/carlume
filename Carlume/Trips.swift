@@ -58,7 +58,9 @@ struct Trip: Codable, Identifiable, Equatable {
 
 /// Builds trips from the live readings and keeps the last 200 on the phone.
 final class TripTracker: ObservableObject {
-    private static let key = "trips"
+    private static let legacyKey = "trips"
+    /// Each account (and the guest) keeps its own trips.
+    private static var key: String { "trips." + DataScope.current }
     static let priceKey = "fuelPricePerLitre"      // in the local currency
 
     @Published private(set) var trips: [Trip] = []
@@ -83,11 +85,28 @@ final class TripTracker: ObservableObject {
         current?.sharpTurns = (current?.sharpTurns ?? 0) + 1
     }
 
-    init() {
-        if let data = UserDefaults.standard.data(forKey: Self.key),
-           let list = try? JSONDecoder().decode([Trip].self, from: data) {
+    init() { load() }
+
+    private func load() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: Self.key), let list = try? JSONDecoder().decode([Trip].self, from: data) {
             trips = list
+        } else if DataScope.current != DataScope.guest, !d.bool(forKey: "trips.claimed"),
+                  let data = d.data(forKey: Self.legacyKey), let list = try? JSONDecoder().decode([Trip].self, from: data) {
+            // Trips saved before accounts had their own: they belong to the first account.
+            trips = list
+            d.set(true, forKey: "trips.claimed")
+            save()
+        } else {
+            trips = []
         }
+    }
+
+    /// Someone else is using the app now (signed in, signed out or guest).
+    func reloadForScope() {
+        current = nil
+        stoppedSince = nil
+        load()
     }
 
     /// Fuel price per litre that the user typed in Settings > Region, or nil.

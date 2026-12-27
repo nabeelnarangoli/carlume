@@ -3,20 +3,40 @@ import Foundation
 enum OBD {
     static var pids: [PIDDef] { PIDCatalog.all }
 
-    /// Turns the reader's headers-on text ("7E8 06 41 0C 1A F8 ...") into
-    /// [sender: payload]. Reassembles long answers sent in several frames.
+    /// The protocol the reader is using (ELM327 numbers): 1-2 J1850, 3 ISO 9141-2,
+    /// 4-5 ISO 14230 (KWP2000), 6-9 CAN (6 and 8 11-bit, 7 and 9 29-bit). 0 = not known yet.
+    static var activeProtocol = 0
+
+    static func isCAN(_ proto: Int) -> Bool { (6...9).contains(proto) || proto == 0 }
+
+    /// Turns the reader's headers-on text into [sender: payload], for every OBD protocol:
+    /// CAN 11-bit ("7E8 06 41 0C 1A F8"), CAN 29-bit ("18 DA F1 10 06 41 0C 1A F8") and the
+    /// older ones ("48 6B 10 41 0C 1A F8 C4": three header bytes, data, a checksum).
+    /// Long answers are put back together, and several computers answering one request
+    /// (engine, gearbox) each keep their own answer.
     static func parseCANLines(_ lines: [String]) -> [String: [UInt8]] {
+        let proto = activeProtocol
+        if proto >= 1 && proto <= 5 { return parseLegacy(lines) }
+        return parseCAN(lines, proto: proto)
+    }
+
+    private static func hexBytes(_ line: String) -> [String]? {
+        let toks = line.split(separator: " ").map(String.init)
+        guard toks.count >= 2, toks.allSatisfy({ tok in !tok.isEmpty && tok.allSatisfy { $0.isHexDigit } }) else { return nil }
+        return toks
+    }
+
+    private static func parseCAN(_ lines: [String], proto: Int) -> [String: [UInt8]] {
         var data: [String: [UInt8]] = [:]
         var expected: [String: Int] = [:]
         for line in lines {
-            let toks = line.split(separator: " ").map(String.init)
-            guard toks.count >= 2, toks.allSatisfy({ tok in tok.allSatisfy { $0.isHexDigit } }) else { continue }
+            guard let toks = hexBytes(line) else { continue }
             let header: String
             let rest: [String]
             if toks[0].count == 3 {
                 header = toks[0].uppercased()
                 rest = Array(toks.dropFirst())
-            } else if toks[0].count == 2 && toks.count > 5 {
+            } else if toks[0].count == 2 && toks.count > 5 && (proto == 7 || proto == 9 || proto == 0) {
                 header = toks[0..<4].joined().uppercased()
                 rest = Array(toks.dropFirst(4))
             } else {
@@ -46,14 +66,58 @@ enum OBD {
         return out
     }
 
-    /// The payload that answers `mode`, preferring the engine computer (7E8).
-    static func pickResponse(_ frames: [String: [UInt8]], mode: UInt8, prefer: [String] = ["7E8", "7E9", "7EA"]) -> [UInt8]? {
+    /// J1850, ISO 9141-2 and KWP2000: each line is [priority, target, sender, data..., checksum].
+    /// Answers are reshaped to look like CAN's, so the rest of the app reads them the same way:
+    /// fault codes get a count byte, and vehicle info (09) its parts in order.
+    private static func parseLegacy(_ lines: [String]) -> [String: [UInt8]] {
+        var bySender: [String: [[UInt8]]] = [:]
+        var order: [String] = []
+        for line in lines {
+            guard let toks = hexBytes(line) else { continue }
+            let b = toks.compactMap { UInt8($0, radix: 16) }
+            guard b.count >= 5 else { continue }
+            let sender = String(format: "%02X", b[2])
+            let body = Array(b[3..<(b.count - 1)])          // drop the header and the checksum
+            if bySender[sender] == nil { order.append(sender) }
+            bySender[sender, default: []].append(body)
+        }
+        var out: [String: [UInt8]] = [:]
+        for sender in order {
+            guard let msgs = bySender[sender], let first = msgs.first, let mode = first.first else { continue }
+            switch mode {
+            case 0x43, 0x47, 0x4A:
+                // Each line holds up to three codes, with no count.
+                let pairs = msgs.flatMap { $0.dropFirst() }
+                out[sender] = [mode, UInt8(min(pairs.count / 2, 255))] + pairs
+            case 0x49 where first.count >= 3:
+                // [49, pid, part number, 4 bytes] per line.
+                let parts = msgs.filter { $0.count >= 3 }.sorted { $0[2] < $1[2] }
+                out[sender] = [mode, first[1], UInt8(parts.count)] + parts.flatMap { $0.dropFirst(3) }
+            default:
+                out[sender] = first
+            }
+        }
+        return out
+    }
+
+    /// The payload that answers `mode` (and `pid`, when given), preferring the engine computer.
+    static func pickResponse(_ frames: [String: [UInt8]], mode: UInt8, pid: UInt8? = nil,
+                             prefer: [String] = ["7E8", "18DAF110", "10", "7E9", "7EA"]) -> [UInt8]? {
         let want = mode &+ 0x40
         let order = prefer.filter { frames[$0] != nil } + frames.keys.sorted().filter { !prefer.contains($0) }
         for h in order {
-            if let d = frames[h], d.first == want { return d }
+            if let d = frames[h], d.first == want, pid.map({ d.count > 1 && d[1] == $0 }) ?? true { return d }
         }
         return nil
+    }
+
+    /// Supported values from every computer that answered a 01 00 / 20 / 40 ... request.
+    static func supportedFromAll(_ frames: [String: [UInt8]], base: UInt8) -> Set<UInt8> {
+        var out = Set<UInt8>()
+        for d in frames.values where d.count >= 6 && d[0] == 0x41 && d[1] == base {
+            out.formUnion(decodeSupported(d))
+        }
+        return out
     }
 
     static func decodeSupported(_ p: [UInt8]?) -> Set<UInt8> {

@@ -35,6 +35,8 @@ struct SettingsView: View {
     @State private var demo = UserDefaults.standard.bool(forKey: AppSettings.demoMode)
     @State private var showPicker = false
     @State private var showVehicle = false
+    @State private var editing: VehicleProfile?
+    @State private var removing: VehicleProfile?
     @ObservedObject private var vehicles = VehicleStore.shared
     @State private var useWiFi = UserDefaults.standard.string(forKey: AppSettings.readerType) == "wifi"
     @AppStorage(AppSettings.wifiHost) private var wifiHost = "192.168.0.10"
@@ -80,27 +82,46 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(header: Text("Your vehicle"),
-                        footer: Text("Give it a name and set make, model, body and engine, by hand or from the VIN. The Live tab then shows the name with the battery, fuel and odometer under it, and the 3D car tab draws your vehicle.")) {
-                    Button {
-                        showVehicle = true
-                    } label: {
+                Section {
+                    ForEach(vehicles.vehicles, id: \.id) { v in
+                        let active = v.id == vehicles.profile.id
                         HStack(spacing: 12) {
-                            Image(systemName: vehicles.profile.created ? "car.fill" : "plus.circle.fill")
+                            Image(systemName: active ? "checkmark.circle.fill" : "car.fill")
                                 .font(.title3)
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(active ? Color.green : Color.accentColor)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(vehicles.profile.created ? vehicles.profile.displayName : "Create your vehicle")
-                                    .foregroundStyle(.primary)
-                                if vehicles.profile.created {
-                                    Text("\(vehicles.profile.title) · \(vehicles.profile.body.rawValue)")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
+                                Text(v.displayName).foregroundStyle(.primary)
+                                Text([v.title, v.body.rawValue, active ? "in use" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            Button("Edit") { editing = v }
+                                .buttonStyle(.borderless)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { vehicles.activate(v.id) }
+                        .swipeActions {
+                            Button("Remove", role: .destructive) { removing = v }
                         }
                     }
+                    Button {
+                        editing = VehicleProfile()
+                    } label: {
+                        Label(vehicles.vehicles.isEmpty ? "Create your vehicle" : "Add a vehicle", systemImage: "plus.circle.fill")
+                    }
+                } header: {
+                    Text("Your vehicles")
+                } footer: {
+                    Text("Tap a vehicle to use it, Edit to change it, or swipe left to remove it. Each vehicle keeps its own details, odometer and service. Carlume works with any car, SUV, pickup or light truck with a standard OBD-II port (most petrol cars from 2001 and diesels from 2004 on, and US cars from 1996). When the car reports a VIN that matches a saved vehicle, Carlume switches to it.")
+                }
+                .confirmationDialog("Remove \(removing?.displayName ?? "this vehicle")?", isPresented: Binding(
+                    get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+                    Button("Remove vehicle", role: .destructive) {
+                        if let r = removing { vehicles.remove(r.id) }
+                        removing = nil
+                    }
+                } message: {
+                    Text("Its details, odometer and service history are deleted from this phone.")
                 }
 
                 AccountSection()
@@ -248,9 +269,12 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .sheet(isPresented: $showPicker) { ReaderPickerView() }
-            .sheet(isPresented: $showVehicle) {
-                VehicleSetupView(profile: vehicles.profile) { vehicles.profile = $0 }
-                    .environmentObject(engine)
+            .sheet(item: $editing) { p in
+                VehicleSetupView(profile: p) { saved in
+                    // A new vehicle, or editing one that isn't in use, also becomes the one in use.
+                    vehicles.profile = saved
+                }
+                .environmentObject(engine)
             }
         }
     }

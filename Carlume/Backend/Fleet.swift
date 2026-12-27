@@ -131,7 +131,17 @@ final class Account: ObservableObject {
     private static let modeKey = "account.mode"          // a manager can switch this phone to driver mode
     private static let pendingFleetKey = "account.pendingFleet"
 
-    @Published var mode: Mode = .signedOut
+    @Published var mode: Mode = .signedOut {
+        // Guests and each account see only their own vehicles and trips.
+        didSet {
+            switch mode {
+            case .signedOut, .solo:
+                DataScope.activate(DataScope.guest)
+            case .driver, .manager:
+                if let id = Backend.session?.userID { DataScope.activate("user." + id) }
+            }
+        }
+    }
     @Published var profile: Profile?
     @Published var fleets: [Fleet] = []
     @Published var myVehicle: FleetVehicle?            // the vehicle this phone drives, if any
@@ -212,6 +222,8 @@ final class Account: ObservableObject {
         profile = nil
         fleets = []
         myVehicle = nil
+        FleetSync.shared.detach()
+        FleetRules.clear()
         UserDefaults.standard.removeObject(forKey: Self.modeKey)
         mode = .signedOut
     }

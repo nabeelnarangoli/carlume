@@ -1,20 +1,111 @@
 import Foundation
 import Combine
 
-/// The one saved vehicle, shared by the Live tab, the 3D car tab and Settings.
+/// Whose data is on screen: a guest, or a signed-in account. Each has its own vehicles and
+/// trips, so a guest never sees (or changes) an account's cars, and the other way round.
+enum DataScope {
+    static let guest = "guest"
+    private(set) static var current: String = initial()
+
+    private static func initial() -> String {
+        if UserDefaults.standard.bool(forKey: "account.solo") { return guest }
+        if let id = Backend.session?.userID { return "user." + id }
+        return guest
+    }
+
+    static func activate(_ scope: String) {
+        guard scope != current else { return }
+        current = scope
+        VehicleStore.shared.reloadForScope()
+        MonitorEngine.shared.trips.reloadForScope()
+    }
+}
+
+/// The saved vehicles for whoever is using the app (see DataScope), and the one in use now.
+/// The Live tab, the 3D car tab and Settings all show the active one.
 final class VehicleStore: ObservableObject {
     static let shared = VehicleStore()
-    @Published var profile: VehicleProfile = VehicleProfile.load() {
+
+    private struct Garage: Codable {
+        var vehicles: [VehicleProfile] = []
+        var activeID: UUID?
+    }
+
+    @Published private(set) var vehicles: [VehicleProfile] = []
+    @Published var profile: VehicleProfile = VehicleProfile() {
         didSet {
-            profile.save()
+            guard !loading else { return }
+            if let i = vehicles.firstIndex(where: { $0.id == profile.id }) {
+                vehicles[i] = profile
+            } else if profile.created {
+                vehicles.append(profile)
+            }
+            save()
             if profile.serviceDateKey != oldValue.serviceDateKey { ServiceReminder.scheduleDateReminder(for: profile) }
         }
+    }
+    private var loading = false
+
+    init() { reloadForScope() }
+
+    private static func key(_ scope: String) -> String { "garage." + scope }
+
+    func reloadForScope() {
+        loading = true
+        defer { loading = false }
+        let scope = DataScope.current
+        var garage = Garage()
+        if let data = UserDefaults.standard.data(forKey: Self.key(scope)),
+           let g = try? JSONDecoder().decode(Garage.self, from: data) {
+            garage = g
+        } else if scope != DataScope.guest, !UserDefaults.standard.bool(forKey: "vehicleProfile.claimed"),
+                  let data = UserDefaults.standard.data(forKey: VehicleProfile.storageKey),
+                  let old = try? JSONDecoder().decode(VehicleProfile.self, from: data) {
+            // The one vehicle saved before accounts had their own: it belongs to the first account.
+            garage = Garage(vehicles: old.created ? [old] : [], activeID: old.created ? old.id : nil)
+            UserDefaults.standard.set(true, forKey: "vehicleProfile.claimed")
+            if let d = try? JSONEncoder().encode(garage) { UserDefaults.standard.set(d, forKey: Self.key(scope)) }
+        }
+        vehicles = garage.vehicles
+        profile = garage.vehicles.first { $0.id == garage.activeID } ?? garage.vehicles.first ?? VehicleProfile()
+    }
+
+    private func save() {
+        let garage = Garage(vehicles: vehicles, activeID: profile.created ? profile.id : vehicles.first?.id)
+        if let d = try? JSONEncoder().encode(garage) { UserDefaults.standard.set(d, forKey: Self.key(DataScope.current)) }
+    }
+
+    /// Makes another saved vehicle the one in use.
+    func activate(_ id: UUID) {
+        guard let v = vehicles.first(where: { $0.id == id }), v.id != profile.id else { return }
+        profile = v
+        ServiceReminder.scheduleDateReminder(for: v)
+    }
+
+    /// Removes a saved vehicle. If it was in use, the next one takes its place.
+    func remove(_ id: UUID) {
+        vehicles.removeAll { $0.id == id }
+        if profile.id == id {
+            loading = true
+            profile = vehicles.first ?? VehicleProfile()
+            loading = false
+            ServiceReminder.scheduleDateReminder(for: profile)
+        }
+        save()
+    }
+
+    /// When the car itself reports a VIN that belongs to another saved vehicle, switch to it.
+    func carReported(vin: String) {
+        let v = vin.uppercased()
+        guard v.count == 17, profile.vin.uppercased() != v,
+              let match = vehicles.first(where: { $0.vin.uppercased() == v }) else { return }
+        activate(match.id)
     }
 }
 
 /// What the 3D view draws: body shape, engine layout and drive.
 /// Comes from the VIN (read from the car, or typed) or from a manual choice.
-struct VehicleProfile: Codable, Equatable {
+struct VehicleProfile: Codable, Equatable, Identifiable {
     enum Body: String, Codable, CaseIterable, Identifiable {
         case suv = "SUV", sedan = "Sedan", hatchback = "Hatchback", pickup = "Pickup", van = "Van / minivan"
         var id: String { rawValue }
@@ -24,9 +115,10 @@ struct VehicleProfile: Codable, Equatable {
         var id: String { rawValue }
     }
 
-    var make = "GMC"
-    var model = "Acadia"
-    var year = "2019"
+    var id = UUID()
+    var make = ""
+    var model = ""
+    var year = ""
     var body: Body = .suv
     var cylinders = 6
     var drive: Drive = .awd
@@ -61,7 +153,7 @@ struct VehicleProfile: Codable, Equatable {
 
     // Written by hand so a profile saved by an older version (without the newer fields) still loads.
     enum CodingKeys: String, CodingKey {
-        case make, model, year, body, cylinders, drive, vin, source, name, created, tankLitres
+        case id, make, model, year, body, cylinders, drive, vin, source, name, created, tankLitres
         case odometerKm, odometerFromCar, odometerUpdated, lastServiceKm, lastServiceDate
         case serviceEveryKm, serviceEveryMonths, serviceRemindKm
         case engineHours, lastServiceHours, serviceEveryHours, serviceLog
@@ -69,6 +161,7 @@ struct VehicleProfile: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         make = try c.decodeIfPresent(String.self, forKey: .make) ?? make
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? model
         year = try c.decodeIfPresent(String.self, forKey: .year) ?? year

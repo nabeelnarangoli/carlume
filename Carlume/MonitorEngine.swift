@@ -48,6 +48,8 @@ final class MonitorEngine: ObservableObject {
     /// Engine off: the app stops asking the car for data and only reads the reader's own
     /// voltage now and then (ATRV, which never goes out on the car's network).
     @Published private(set) var enginePaused = false
+    /// The reader is connected but the car gave no answer on any OBD protocol.
+    @Published private(set) var carNotAnswering = false
     /// Set only on a manager's copy of a fleet vehicle's screens (see `viewer`). Nil on the phone in the car.
     @Published private(set) var remote: RemoteInfo?
 
@@ -244,11 +246,23 @@ final class MonitorEngine: ObservableObject {
         enginePaused = false
         status = "Connecting to the car"
 
-        // Reset the reader, then: no echo, no extra line feeds, spaces on, headers on, adaptive timing.
+        carNotAnswering = false
+        OBD.activeProtocol = 0
+
+        // Reset the reader, then: no echo, no extra line feeds, spaces on, headers on,
+        // adaptive timing, and up to 400 ms for a slow computer to answer (some makes,
+        // like Nissan, answer later than GM).
         elm.command("ATZ", timeout: 5) { [weak self] _ in
             self?.after(1) {
-                self?.sendAll(["ATE0", "ATL0", "ATS1", "ATH1", "ATAT1"], sid: sid) {
-                    self?.chooseProtocol(["6", "0"], sid: sid)
+                self?.sendAll(["ATE0", "ATL0", "ATS1", "ATH1", "ATAT1", "ATST64"], sid: sid) {
+                    guard let self else { return }
+                    // The protocol that last worked first, then CAN 11-bit 500k (most cars since
+                    // 2008), then let the reader try every protocol in turn.
+                    var options: [String] = []
+                    if let last = UserDefaults.standard.string(forKey: self.lastProtocolKey), last != "0" { options.append(last) }
+                    if !options.contains("6") { options.append("6") }
+                    options.append("0")
+                    self.chooseProtocol(options, sid: sid)
                 }
             }
         }
@@ -260,28 +274,65 @@ final class MonitorEngine: ObservableObject {
         elm.command(first) { [weak self] _ in self?.sendAll(Array(cmds.dropFirst()), sid: sid, then: then) }
     }
 
-    /// "6" = CAN 11-bit 500 kbaud (what GM uses); "0" = let the reader search.
+    /// The protocol that last worked, kept for each saved vehicle.
+    private var lastProtocolKey: String { "obdLastProtocol." + VehicleStore.shared.profile.id.uuidString }
+
+    /// Tries each protocol until the car answers 01 00 ("which values do you have?").
+    /// "0" lets the reader try all of them (CAN 11/29-bit at 500k and 250k, KWP2000,
+    /// ISO 9141-2, J1850), which can take up to 30 seconds on older cars.
     private func chooseProtocol(_ options: [String], sid: Int) {
         guard sid == session, let elm else { return }
         guard let proto = options.first else {
-            // The car is off (or the ignition is). Don't keep asking it every few seconds,
-            // which would keep its computers awake; watch the reader's voltage instead.
-            status = "Car is off. Waiting for the engine to start"
+            // Nothing answered. Either the ignition is off, or this car doesn't share data
+            // on the standard OBD port. Watch the reader's voltage and try again later.
+            status = "The reader is connected, but the car isn't answering"
+            carNotAnswering = true
             enginePaused = true
             pausedBaseline = nil
             scheduleProbe(sid, after: 20)
             return
         }
+        status = proto == "0" ? "Looking for the car's protocol (up to 30 seconds)" : "Connecting to the car"
         elm.command("ATSP" + proto) { [weak self] _ in
-            elm.command("0100", timeout: 10) { result in
+            elm.command("0100", timeout: proto == "0" ? 30 : 10) { result in
                 guard let self, sid == self.session else { return }
-                if case .success(let lines) = result, let p = OBD.pickResponse(OBD.parseCANLines(lines), mode: 0x01) {
-                    self.supported = OBD.decodeSupported(p)
-                    self.readMoreSupported(0x20, sid: sid)
-                } else {
+                guard case .success(let lines) = result,
+                      lines.contains(where: { $0.split(separator: " ").count >= 3 && $0.allSatisfy { $0.isHexDigit || $0 == " " } }) else {
                     self.chooseProtocol(Array(options.dropFirst()), sid: sid)
+                    return
+                }
+                // Learn which protocol answered, so its replies are read the right way.
+                self.learnProtocol(proto, sid: sid) {
+                    let found = OBD.supportedFromAll(OBD.parseCANLines(lines), base: 0x00)
+                    guard !found.isEmpty else {
+                        self.chooseProtocol(Array(options.dropFirst()), sid: sid)
+                        return
+                    }
+                    self.carNotAnswering = false
+                    self.supported = found
+                    self.readMoreSupported(0x20, sid: sid)
                 }
             }
+        }
+    }
+
+    private func learnProtocol(_ tried: String, sid: Int, then: @escaping () -> Void) {
+        if let n = Int(tried, radix: 16), n != 0 {
+            OBD.activeProtocol = n
+            UserDefaults.standard.set(tried, forKey: self.lastProtocolKey)
+            then()
+            return
+        }
+        elm?.command("ATDPN") { [weak self] result in
+            guard let self, sid == self.session else { return }
+            if case .success(let lines) = result, let line = lines.first {
+                let code = line.uppercased().replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
+                if let n = Int(code, radix: 16), (1...9).contains(n) {
+                    OBD.activeProtocol = n
+                    UserDefaults.standard.set(String(n, radix: 16).uppercased(), forKey: self.lastProtocolKey)
+                }
+            }
+            then()
         }
     }
 
@@ -295,8 +346,8 @@ final class MonitorEngine: ObservableObject {
     /// supported, 0120 answers for 21-40, and so on up to C0.
     private func readMoreSupported(_ base: UInt8, sid: Int) {
         guard base <= 0xC0, supported.contains(base) else { return becameLive(sid) }
-        query(0x01, base, sid: sid) { [weak self] p in
-            self?.supported.formUnion(OBD.decodeSupported(p))
+        queryAll(0x01, base, sid: sid) { [weak self] frames in
+            self?.supported.formUnion(OBD.supportedFromAll(frames, base: base))
             self?.readMoreSupported(base + 0x20, sid: sid)
         }
     }
@@ -312,10 +363,35 @@ final class MonitorEngine: ObservableObject {
         readVehicleInfo(sid: sid) { [weak self] in self?.pollCycle(sid) }
     }
 
+    /// Asks the car for its VIN now (mode 09 PID 02, a read-only request). Nil if the
+    /// car doesn't answer within 10 seconds or doesn't share its VIN.
+    func readVIN(done: @escaping (String?) -> Void) {
+        if demoMode { done(vehicleInfo["VIN"]); return }
+        guard connected, elm != nil else { done(nil); return }
+        var finished = false
+        query(0x09, 0x02, sid: session) { [weak self] p in
+            guard !finished else { return }
+            finished = true
+            let text = (OBD.ascii(p) ?? "").uppercased().filter { $0.isLetter || $0.isNumber }
+            let vin = text.count >= 17 ? String(text.suffix(17)) : nil
+            if let vin { self?.vehicleInfo["VIN"] = vin }
+            done(vin)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+            guard !finished else { return }
+            finished = true
+            done(nil)
+        }
+    }
+
     /// VIN and engine computer name (mode 09), read once per connection.
     private func readVehicleInfo(sid: Int, then: @escaping () -> Void) {
         query(0x09, 0x02, sid: sid) { [weak self] p in
-            if let vin = OBD.ascii(p) { self?.vehicleInfo["VIN"] = vin }
+            if let vin = OBD.ascii(p) {
+                self?.vehicleInfo["VIN"] = vin
+                // Plugged into another saved vehicle? Switch to it.
+                VehicleStore.shared.carReported(vin: String(vin.uppercased().filter { $0.isLetter || $0.isNumber }.suffix(17)))
+            }
             self?.query(0x09, 0x0A, sid: sid) { p in
                 if let name = OBD.ascii(p) { self?.vehicleInfo["Engine computer"] = name }
                 self?.query(0x09, 0x04, sid: sid) { p in
@@ -329,6 +405,17 @@ final class MonitorEngine: ObservableObject {
     // MARK: - Polling
 
     private enum Job { case pid(PIDDef), battery, codes, trans }
+
+    /// The transmission temperature request is GM's own, so it's only sent to GM cars
+    /// (by the VIN the car reports, or the make in Settings when there's no VIN).
+    private var isGM: Bool {
+        let gm = ["GMC", "Chevrolet", "Cadillac", "Buick", "Holden", "GM", "Pontiac", "Hummer", "Opel", "Vauxhall"]
+        if let vin = vehicleInfo["VIN"], vin.count == 17, let make = VINDecoder.offline(vin).make {
+            return gm.contains { make.localizedCaseInsensitiveContains($0) }
+        }
+        let make = VehicleStore.shared.profile.make
+        return gm.contains { make.localizedCaseInsensitiveContains($0) }
+    }
 
     private func pollCycle(_ sid: Int) {
         guard sid == session, connected else { return }
@@ -345,7 +432,7 @@ final class MonitorEngine: ObservableObject {
         }
         if cycle % 5 == 0 { jobs.append(.battery) }
         if Date().timeIntervalSince(lastCodes) >= 30 { jobs.append(.codes) }
-        if UserDefaults.standard.bool(forKey: AppSettings.transTempEnabled), transFails < 3,
+        if UserDefaults.standard.bool(forKey: AppSettings.transTempEnabled), transFails < 3, isGM,
            Date().timeIntervalSince(lastTrans) >= 10 {
             jobs.append(.trans)
         }
@@ -402,6 +489,14 @@ final class MonitorEngine: ObservableObject {
     }
 
     private func query(_ mode: UInt8, _ pid: UInt8?, sid: Int, done: @escaping ([UInt8]?) -> Void) {
+        queryAll(mode, pid, sid: sid) { frames in
+            let match: UInt8? = [0x01, 0x02, 0x09].contains(mode) ? pid : nil
+            done(OBD.pickResponse(frames, mode: mode, pid: match))
+        }
+    }
+
+    /// Every computer's answer to one request, by sender.
+    private func queryAll(_ mode: UInt8, _ pid: UInt8?, sid: Int, done: @escaping ([String: [UInt8]]) -> Void) {
         guard sid == session, let elm else { return }
         let cmd = String(format: "%02X", mode) + (pid.map { String(format: "%02X", $0) } ?? "")
         elm.command(cmd) { [weak self] result in
@@ -409,7 +504,7 @@ final class MonitorEngine: ObservableObject {
             switch result {
             case .success(let lines):
                 self.timeouts = 0
-                done(OBD.pickResponse(OBD.parseCANLines(lines), mode: mode))
+                done(OBD.parseCANLines(lines))
             case .failure:
                 self.timeouts += 1
                 if self.timeouts >= 6 {
@@ -419,7 +514,7 @@ final class MonitorEngine: ObservableObject {
                     }
                     return
                 }
-                done(nil)
+                done([:])
             }
         }
     }
@@ -435,9 +530,15 @@ final class MonitorEngine: ObservableObject {
     /// True when the engine looks off: RPM under 250 (or the engine computer no longer
     /// answering) and the battery not being charged (under 13.2 V).
     private func engineLooksOff() -> Bool {
+        let now = Date()
+        // A fresh RPM decides it, whatever the battery shows: some cars charge at only
+        // 12.5 to 13 V while running.
+        if let r = values["rpm"], let rpm = r.value, now.timeIntervalSince(r.time) < 8 { return rpm < 250 }
         if let v = values["battery_v"]?.value, v >= 13.2 { return false }
-        if let r = values["rpm"], let rpm = r.value, Date().timeIntervalSince(r.time) < 8 { return rpm < 250 }
-        return supported.contains(0x0C)        // RPM supported but no fresh answer: ignition is off
+        // No fresh RPM: off only if the car has stopped answering altogether, not just this
+        // one value (some cars answer RPM slowly or not at all).
+        let carAnswered = values.contains { $0.key != "battery_v" && $0.value.value != nil && now.timeIntervalSince($0.value.time) < 8 }
+        return !carAnswered
     }
 
     /// Called after every round. After a full minute of "engine off" it pauses and returns true.
@@ -520,13 +621,28 @@ final class MonitorEngine: ObservableObject {
                 self.resumeFromPause(sid, reason: String(format: "Engine started (%.1f V)", v))
             } else {
                 self.battery.noteResting(v, parkedSince: self.pausedAt ?? Date())
-                self.scheduleProbe(sid, after: 30)
+                // Some cars' voltage barely rises when started (smart charging), so every
+                // 2 minutes also ask the car itself once.
+                self.voltageProbes += 1
+                if self.voltageProbes % 4 == 0 {
+                    self.probeCar(sid, token: token)
+                } else {
+                    self.scheduleProbe(sid, after: 30)
+                }
             }
         }
     }
 
-    /// Only for readers without a voltage reading: one RPM request a minute.
+    private var voltageProbes = 0
+
+    /// One RPM request: for readers without a voltage reading (once a minute), and now and
+    /// then for cars whose voltage doesn't show the engine starting.
     private func probeCar(_ sid: Int, token: Int) {
+        if !connected, let t = currentTransport {
+            // The car never answered on any protocol: look for it again from the start.
+            startSession(transport: t)
+            return
+        }
         query(0x01, 0x0C, sid: sid) { [weak self] p in
             guard let self, sid == self.session, self.enginePaused, token == self.probeToken else { return }
             if let def = PIDCatalog.all.first(where: { $0.pid == 0x0C }), let rpm = OBD.decode(def, p), rpm >= 400 {
@@ -586,8 +702,13 @@ final class MonitorEngine: ObservableObject {
                     }
                     return
                 }
-                self.query(kinds[i].1, nil, sid: sid) { p in
-                    found.append((kinds[i].0, OBD.decodeDTCs(p)))
+                // Engine, gearbox and any other computer that answers: each one's codes.
+                self.queryAll(kinds[i].1, nil, sid: sid) { frames in
+                    var list: [String] = []
+                    for d in frames.values where d.first == kinds[i].1 &+ 0x40 {
+                        for c in OBD.decodeDTCs(d) where !list.contains(c) { list.append(c) }
+                    }
+                    found.append((kinds[i].0, list))
                     step(i + 1)
                 }
             }

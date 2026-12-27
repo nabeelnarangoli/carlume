@@ -549,9 +549,7 @@ struct VehicleSetupView: View {
                 .textInputAutocapitalization(.characters)
                 .autocorrectionDisabled()
                 .font(.body.monospaced())
-            if let carVIN = engine.vehicleInfo["VIN"], carVIN != vin {
-                Button("Use the VIN read from the car") { vin = carVIN }
-            }
+            VINCaptureRows(vin: $vin)
             if let o = offline {
                 if o.valid {
                     LabeledContent("Maker", value: o.make ?? "Not in the app's list")

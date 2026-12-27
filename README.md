@@ -369,3 +369,12 @@ All of these only read from the car. Limits are in Settings on the Live screen (
 - **After-hours use** and **outside the fleet's area** (phone GPS) for fleet vehicles.
 - **Weekly report card**: Trips > Weekly report card on the phone, Manage > Weekly report card for managers, plus a Sunday 6 PM notification.
 - **Tyre pressure**: All data shows it only if the car sends it; standard OBD-II doesn't, so most cars show "Not shared by this car".
+
+## Any car, several vehicles, guest mode
+
+- **Protocols:** tries the protocol that last worked for this vehicle, then CAN 11-bit 500k, then lets the reader search all of them (CAN 11/29-bit 500k/250k, KWP2000, ISO 9141-2, J1850), learning which one answered with ATDPN. Replies from every protocol are read (`OBD.parseCANLines`), and several computers answering one request (engine, gearbox) each keep their own answer. Supported values are read fresh for each connection, from every computer that answers. GM's own transmission-temperature request is only sent to GM vehicles.
+- **Engine off:** decided by RPM when the car answers it; otherwise only when the car stops answering altogether. While paused, the car is asked once every 2 minutes too, for cars whose voltage barely rises when started.
+- **Car not answering:** the Live screen says so and Carlume keeps retrying.
+- **Vehicles:** Settings > Your vehicles: add, edit, remove, tap to switch. A car reporting a VIN that matches a saved vehicle switches to it.
+- **VIN:** read from the car (09 02) or scanned with the camera (VisionKit), in Your vehicles and in the manager's Add a vehicle.
+- **Guest and accounts:** each account and the guest keep their own vehicles and trips (`DataScope`). The vehicle saved before this change moves to the first account that signs in.

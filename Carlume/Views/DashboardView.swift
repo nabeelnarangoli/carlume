@@ -46,7 +46,7 @@ struct DashboardView: View {
                                 .multilineTextAlignment(.leading)
                         }
                     }
-                    if engine.enginePaused { pausedRow }
+                    if engine.enginePaused && !engine.carNotAnswering { pausedRow }
                     // Warnings pop up over the screen (see `popup`); here they take one small line.
                     if !alertGroups.isEmpty && pendingAlert == nil { activeAlertsRow }
                     if engine.milOn == true {
@@ -412,6 +412,9 @@ struct DashboardView: View {
     private var waitingText: String {
         if remote != nil {
             return "No live data from this vehicle yet. It shows here once the driver's phone is connected to the car with Carlume open."
+        }
+        if engine.carNotAnswering {
+            return "The reader is connected, but the car isn't answering.\n\nStart the engine (or switch the ignition fully on) and wait a minute: Carlume tries every OBD protocol, and it keeps checking by itself.\n\nIf it still doesn't answer, the reader may not support this car's protocol, or the car may not share data on its OBD port. Most cars from 2001 on (petrol), 2004 on (diesel) and US cars from 1996 do."
         }
         if engine.demoMode { return "Starting the demo…" }
         if engine.usesWiFi { return "Plug in the Wi-Fi reader, switch the car on and join the reader's Wi-Fi in iPhone Settings." }

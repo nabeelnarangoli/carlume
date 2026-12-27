@@ -60,7 +60,7 @@ final class Car3DController: NSObject, ObservableObject, SCNSceneRendererDelegat
         scene.background.contents = UIColor(red: 0.04, green: 0.06, blue: 0.10, alpha: 1)
         scene.rootNode.addChildNode(carRoot)
         addStage()
-        build(VehicleProfile.load())
+        build(VehicleStore.shared.profile)
     }
 
     // MARK: - Called from SwiftUI (main thread)

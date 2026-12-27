@@ -464,17 +464,36 @@ struct AddFleetVehicleView: View {
     @State private var make = ""
     @State private var model = ""
     @State private var year = ""
+    @State private var vin = ""
     @State private var error: String?
     @State private var saving = false
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Name, e.g. Van 3", text: $name)
-                TextField("Number plate", text: $plate).textInputAutocapitalization(.characters)
-                TextField("Make", text: $make)
-                TextField("Model", text: $model)
-                TextField("Year", text: $year).keyboardType(.numberPad)
+                Section {
+                    TextField("Name, e.g. Van 3", text: $name)
+                    TextField("Number plate", text: $plate).textInputAutocapitalization(.characters)
+                    TextField("Make", text: $make)
+                    TextField("Model", text: $model)
+                    TextField("Year", text: $year).keyboardType(.numberPad)
+                }
+                Section {
+                    TextField("17-character VIN (optional)", text: $vin)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                    VINCaptureRows(vin: $vin)
+                    let o = VINDecoder.offline(vin)
+                    if vin.count == 17, o.valid, make.isEmpty || year.isEmpty {
+                        Button("Fill in maker and year from the VIN") {
+                            if make.isEmpty, let m = o.make { make = m }
+                            if year.isEmpty, let y = o.year { year = String(y) }
+                        }
+                    }
+                } header: {
+                    Text("VIN")
+                }
                 if let error { Text(error).foregroundStyle(.orange).font(.footnote) }
             }
             .navigationTitle("Add a vehicle")
@@ -492,9 +511,10 @@ struct AddFleetVehicleView: View {
         guard let f = store.fleet else { return }
         saving = true
         defer { saving = false }
-        struct Row: Encodable { let fleet_id, name, plate, make, model, year: String }
+        struct Row: Encodable { let fleet_id, name, plate, make, model, year, vin: String }
         do {
-            try await Backend.insert("vehicles", [Row(fleet_id: f.id, name: name, plate: plate, make: make, model: model, year: year)])
+            try await Backend.insert("vehicles", [Row(fleet_id: f.id, name: name, plate: plate, make: make, model: model, year: year,
+                                                       vin: vin.uppercased().trimmingCharacters(in: .whitespaces))])
             await store.load(f)
             dismiss()
         } catch {
